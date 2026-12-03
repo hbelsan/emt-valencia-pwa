@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+data/google_transit.zip
+data/bus_lanes.geojson
+data/traffic_latest.geojson

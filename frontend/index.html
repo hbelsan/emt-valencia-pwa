@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#e30613" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>EMT València · Rutas Inteligentes</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="app">
+    <!-- Fullscreen Interactive Map -->
+    <div id="map"></div>
+
+    <!-- Map Floating Controls (Traffic Layer & Nearby Stops) -->
+    <div class="map-controls">
+      <button id="btn-traffic" class="chip-btn" title="Mostrar tráfico en tiempo real">
+        <span class="dot dot-traffic"></span>
+        <span>Tráfico</span>
+      </button>
+      <button id="btn-stops" class="chip-btn active" title="Mostrar paradas cercanas">
+        <span>Paradas</span>
+      </button>
+      <button id="btn-pick-map" class="chip-btn" title="Tocar mapa para elegir destino">
+        <span>📍 Elegir en mapa</span>
+      </button>
+    </div>
+
+    <!-- Traffic Legend (shown when traffic layer is active) -->
+    <div id="traffic-legend" class="traffic-legend hidden">
+      <span class="leg"><i style="background:#22c55e"></i>Fluido</span>
+      <span class="leg"><i style="background:#f59e0b"></i>Denso</span>
+      <span class="leg"><i style="background:#ef4444"></i>Congestionado</span>
+      <span class="leg"><i style="background:#111827"></i>Cortado</span>
+    </div>
+
+    <!-- Main Mobile-First Panel (Side panel on desktop, Bottom/Top split on mobile) -->
+    <aside class="panel" id="panel">
+      <header class="brand-bar">
+        <div class="brand-left">
+          <img src="/static/icon.svg" alt="EMT" class="brand-icon" />
+          <div>
+            <h1>EMT València</h1>
+            <p class="subtitle">Hiperrutas · SAE + Tráfico en vivo</p>
+          </div>
+        </div>
+        <span id="live-pill" class="live-pill" title="Datos en tiempo real activos">● EN VIVO</span>
+      </header>
+
+      <!-- Search Form -->
+      <section class="search-box">
+        <div class="field-row">
+          <span class="pin pin-origin">A</span>
+          <div class="input-wrap">
+            <input id="origin-input" type="text" placeholder="Origen (GPS o dirección en València)" autocomplete="off" />
+            <div id="origin-suggestions" class="suggestions hidden"></div>
+          </div>
+          <button id="btn-gps" class="icon-btn" title="Usar mi ubicación GPS">◎</button>
+        </div>
+
+        <div class="field-row">
+          <span class="pin pin-dest">B</span>
+          <div class="input-wrap">
+            <input id="dest-input" type="text" placeholder="¿A dónde vas en València?" autocomplete="off" />
+            <div id="dest-suggestions" class="suggestions hidden"></div>
+          </div>
+          <button id="btn-swap" class="icon-btn" title="Intercambiar origen y destino">⇅</button>
+        </div>
+
+        <div class="options-row">
+          <select id="transfer-pref" aria-label="Preferencia de transbordo">
+            <option value="1.5">⚡ Priorizar rapidez (hiperruta)</option>
+            <option value="3.0" selected>⚖️ Equilibrado (transbordo moderado)</option>
+            <option value="7.0">🚌 Preferir ruta directa</option>
+          </select>
+          <button id="btn-calc" class="btn-primary">Calcular</button>
+        </div>
+
+        <!-- Quick Demo Shortcuts for València -->
+        <div class="quick-chips">
+          <button class="quick-chip" data-olat="39.4698" data-olon="-0.3764" data-oname="Plaça de l'Ajuntament" data-dlat="39.4549" data-dlon="-0.3504" data-dname="Ciutat de les Arts i les Ciències">Ajuntament → CAC</button>
+          <button class="quick-chip" data-olat="39.4856" data-olon="-0.3586" data-oname="Benimaclet" data-dlat="39.4754" data-dlon="-0.3249" data-dname="Platja de la Malva-rosa">Benimaclet → Malva-rosa</button>
+          <button class="quick-chip" data-olat="39.4669" data-olon="-0.3772" data-oname="Estació del Nord" data-dlat="39.4796" data-dlon="-0.3418" data-dname="Campus Tarongers UV">Nord → Tarongers</button>
+        </div>
+      </section>
+
+      <!-- Status / Meta bar -->
+      <div id="status-bar" class="status-bar hidden"></div>
+
+      <!-- Comparative Results Cards -->
+      <section id="results" class="results">
+        <div class="empty-state">
+          <p><strong>Combina líneas inteligentemente</strong></p>
+          <p>Introduce un destino, pulsa un atajo o toca <em>"Elegir en mapa"</em> para comparar la opción combinada más rápida frente a la línea directa con tiempos reales SAE y tráfico municipal.</p>
+        </div>
+      </section>
+
+      <!-- Required CC BY 4.0 & OSM Attribution Footer -->
+      <footer class="attribution">
+        Datos: <a href="https://opendata.vlci.valencia.es" target="_blank" rel="noopener">Ayuntamiento de València (CC BY 4.0)</a> · EMT València · © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> &amp; CARTO
+      </footer>
+    </aside>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>
