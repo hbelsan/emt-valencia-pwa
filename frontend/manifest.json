@@ -1,11 +1,11 @@
 {
-  "name": "EMT València — Rutas Inteligentes",
-  "short_name": "EMT Router",
-  "description": "Optimizador de rutas y combinaciones EMT València en tiempo real con SAE y tráfico municipal.",
+  "name": "Transit VLC",
+  "short_name": "Transit",
+  "description": "Rutas urbanas privadas en tiempo real.",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#0f172a",
-  "theme_color": "#e30613",
+  "background_color": "#ffffff",
+  "theme_color": "#0a0a0a",
   "orientation": "portrait-primary",
   "icons": [
     {

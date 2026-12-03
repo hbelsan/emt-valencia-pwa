@@ -5,3 +5,7 @@ __pycache__/
 data/google_transit.zip
 data/bus_lanes.geojson
 data/traffic_latest.geojson
+data/app.db
+data/app.db-shm
+data/app.db-wal
+data/.session_secret

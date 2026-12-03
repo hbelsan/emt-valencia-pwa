@@ -1,531 +1,1216 @@
-// EMT València — Optimizador de Rutas & Hiperrutas (PWA Frontend)
+// VLC // TRANSIT — Private Mobile-First PWA (Monochrome Monospace UI)
 
 const VALENCIA_CENTER = [39.4699, -0.3763];
+const LS_GPS_KEY = "vlc_transit_last_gps";
+
+// Inline Monochrome Geometric SVG Icons (Zero Emojis)
+const ICONS = {
+  walk: `<svg class="ico-xs" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2"/><path d="M12 8l-2 6 4 2 1 5M10 14l-3 5M9 10l6 1"/></svg>`,
+  bus: `<svg class="ico-xs" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="14"/><path d="M4 11h16M7 18v2M17 18v2M7 14h2M15 14h2"/></svg>`,
+  clock: `<svg class="ico-xs" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>`,
+  traffic: `<svg class="ico-xs" viewBox="0 0 24 24"><polygon points="12 3 22 20 2 20"/><path d="M12 10v4M12 17h.01"/></svg>`,
+  lane: `<svg class="ico-xs" viewBox="0 0 24 24"><path d="M5 4v16M19 4v16M12 4v4M12 10v4M12 16v4"/></svg>`,
+  map: `<svg class="ico-xs" viewBox="0 0 24 24"><path d="M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2V6z"/><path d="M9 4v14M15 6v14"/></svg>`,
+  star: `<svg class="ico-xs" viewBox="0 0 24 24"><polygon points="12 3 15 9.5 22 10.3 16.8 15 18.2 21.8 12 18.4 5.8 21.8 7.2 15 2 10.3 9 9.5 12 3"/></svg>`,
+  trash: `<svg class="ico-xs" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>`,
+};
 
 const state = {
-  origin: { lat: 39.4698, lon: -0.3764, name: "Plaça de l'Ajuntament" },
+  user: null,
+  authMode: "login",
+  activeView: "route",
+  origin: null,
   dest: null,
-  pickMode: false,
-  trafficVisible: false,
-  stopsVisible: true,
   options: [],
   selectedIdx: 0,
+  // Plan view
+  planOrigin: null,
+  planDest: null,
+  planOptions: [],
+  planSelectedIdx: 0,
+  // Favorites
+  favPlaces: [],
+  favRoutes: [],
+  favFormOrigin: null,
+  favFormDest: null,
+  favFormPlace: null,
+  // Optional Map modal (initialized lazily)
+  map: null,
+  mapTrafficLayer: null,
+  mapStopsLayer: null,
+  mapRouteLayer: null,
+  mapPickLayer: null,
+  mapTrafficOn: false,
+  mapStopsOn: false,
+  mapPickTarget: null, // "origin" | "dest" | null
+  mapPickedPoint: null,
 };
 
-// Initialize Leaflet Map
-const map = L.map("map", { zoomControl: false }).setView(VALENCIA_CENTER, 14);
-L.control.zoom({ position: "bottomright" }).addTo(map);
+// ---------- Helpers ----------
 
-L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", {
-  attribution: "&copy; OpenStreetMap &copy; CARTO",
-  maxZoom: 19,
-}).addTo(map);
+function $(id) {
+  return document.getElementById(id);
+}
 
-const trafficLayer = L.layerGroup();
-const stopsLayer = L.layerGroup().addTo(map);
-const routeLayer = L.layerGroup().addTo(map);
-const pinsLayer = L.layerGroup().addTo(map);
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
 
-// DOM elements
-const originInput = document.getElementById("origin-input");
-const destInput = document.getElementById("dest-input");
-const originSug = document.getElementById("origin-suggestions");
-const destSug = document.getElementById("dest-suggestions");
-const btnGps = document.getElementById("btn-gps");
-const btnSwap = document.getElementById("btn-swap");
-const btnCalc = document.getElementById("btn-calc");
-const btnTraffic = document.getElementById("btn-traffic");
-const btnStops = document.getElementById("btn-stops");
-const btnPickMap = document.getElementById("btn-pick-map");
-const trafficLegend = document.getElementById("traffic-legend");
-const transferPref = document.getElementById("transfer-pref");
-const statusBar = document.getElementById("status-bar");
-const resultsEl = document.getElementById("results");
+function favLocalKey() {
+  return `vlc_transit_favs_${state.user?.username || "anon"}`;
+}
 
-// Helper: Pin Markers
-function renderPins() {
-  pinsLayer.clearLayers();
-  if (state.origin) {
-    L.circleMarker([state.origin.lat, state.origin.lon], {
-      radius: 9,
-      fillColor: "#2563eb",
-      color: "#ffffff",
-      weight: 3,
-      fillOpacity: 1,
-    })
-      .bindPopup(`<b>Origen</b><br>${state.origin.name}`)
-      .addTo(pinsLayer);
+function saveFavsMirror() {
+  try {
+    localStorage.setItem(
+      favLocalKey(),
+      JSON.stringify({ places: state.favPlaces, routes: state.favRoutes })
+    );
+  } catch {}
+}
+
+function loadFavsMirror() {
+  try {
+    const raw = localStorage.getItem(favLocalKey());
+    if (raw) return JSON.parse(raw);
+  } catch {}
+  return { places: [], routes: [] };
+}
+
+async function apiFetch(url, opts = {}) {
+  const res = await fetch(url, {
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+    ...opts,
+  });
+  if (res.status === 401 && !url.startsWith("/api/auth/")) {
+    showAuthGate();
+    throw new Error("Sesión expirada");
   }
-  if (state.dest) {
-    L.circleMarker([state.dest.lat, state.dest.lon], {
-      radius: 9,
-      fillColor: "#e30613",
-      color: "#ffffff",
-      weight: 3,
-      fillOpacity: 1,
-    })
-      .bindPopup(`<b>Destino</b><br>${state.dest.name}`)
-      .addTo(pinsLayer);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.detail || `Error ${res.status}`);
+  }
+  return data;
+}
+
+// ---------- Auth Gate ----------
+
+function showAuthGate() {
+  state.user = null;
+  document.title = "Acceso Privado";
+  $("auth-gate").classList.remove("hidden");
+  $("app-shell").classList.add("hidden");
+}
+
+function showAppShell(user) {
+  state.user = user;
+  document.title = "VLC // TRANSIT";
+  $("user-badge").textContent = user.display_name || user.username;
+  $("auth-gate").classList.add("hidden");
+  $("app-shell").classList.remove("hidden");
+  initAfterLogin();
+}
+
+function setAuthMode(mode) {
+  state.authMode = mode;
+  $("tab-login").classList.toggle("active", mode === "login");
+  $("tab-register").classList.toggle("active", mode === "register");
+  $("auth-display-wrap").classList.toggle("hidden", mode !== "register");
+  $("auth-password").autocomplete = mode === "register" ? "new-password" : "current-password";
+  $("auth-submit").textContent = mode === "register" ? "CREAR CUENTA" : "ENTRAR";
+  $("auth-error").classList.add("hidden");
+}
+
+$("tab-login").addEventListener("click", () => setAuthMode("login"));
+$("tab-register").addEventListener("click", () => setAuthMode("register"));
+
+$("auth-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const errEl = $("auth-error");
+  errEl.classList.add("hidden");
+  const btn = $("auth-submit");
+  btn.disabled = true;
+
+  try {
+    const endpoint = state.authMode === "register" ? "/api/auth/register" : "/api/auth/login";
+    const body = {
+      username: $("auth-username").value.trim(),
+      password: $("auth-password").value,
+      display_name: state.authMode === "register" ? $("auth-display").value.trim() || null : null,
+    };
+    const data = await apiFetch(endpoint, { method: "POST", body: JSON.stringify(body) });
+    showAppShell(data.user);
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove("hidden");
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("btn-logout").addEventListener("click", async () => {
+  await apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
+  showAuthGate();
+});
+
+// ---------- View Switching ----------
+
+function switchView(viewName) {
+  state.activeView = viewName;
+  document.querySelectorAll(".view").forEach((el) => {
+    el.classList.toggle("active", el.id === `view-${viewName}`);
+  });
+  document.querySelectorAll(".nav-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.view === viewName);
+  });
+  if (viewName === "favs") {
+    renderFavorites();
   }
 }
 
-// Nearby Stops Layer with On-Demand Live SAE Popup
-async function loadNearbyStops(lat, lon) {
-  if (!state.stopsVisible) return;
+document.querySelectorAll(".nav-btn").forEach((btn) => {
+  btn.addEventListener("click", () => switchView(btn.dataset.view));
+});
+
+// ---------- Smart GPS (Zero Repeated Permission Prompts) ----------
+
+function applyOrigin(loc) {
+  state.origin = loc;
+  $("origin-input").value = loc.name;
+  $("origin-portal").value = loc.portal || "";
+}
+
+function applyDest(loc) {
+  state.dest = loc;
+  $("dest-input").value = loc.name;
+  $("dest-portal").value = loc.portal || "";
+}
+
+function saveLastGps(lat, lon) {
   try {
-    const resp = await fetch(`/api/stops/nearby?lat=${lat}&lon=${lon}&radius_m=550&limit=16`);
-    const data = await resp.json();
-    stopsLayer.clearLayers();
-    for (const s of data.stops || []) {
-      const marker = L.circleMarker([s.lat, s.lon], {
-        radius: 5.5,
-        fillColor: "#f8fafc",
-        color: "#e30613",
-        weight: 2,
-        fillOpacity: 0.95,
-      });
-      marker.bindPopup(`<b>Parada ${s.stop_id}</b><br>${s.name}<br><small>Cargando tiempos SAE...</small>`);
-      marker.on("click", async () => {
-        try {
-          const r = await fetch(`/api/stops/${s.stop_id}/sae`);
-          const sae = await r.json();
-          const rows = (sae.arrivals || [])
-            .slice(0, 6)
-            .map((a) => `<div><b>L${a.line}</b> ${a.destination} — <b>${a.raw_text}</b></div>`)
-            .join("");
-          marker.setPopupContent(
-            `<b>Parada ${s.stop_id} · ${s.name}</b><br>` +
-              (rows || `<small>${sae.error || "Sin estimaciones SAE ahora"}</small>`) +
-              `<br><small style="color:#64748b">${sae.from_cache ? "Caché SAE" : "SAE en vivo"}</small>`
-          );
-        } catch {
-          marker.setPopupContent(`<b>Parada ${s.stop_id} · ${s.name}</b><br><small>Error consultando SAE</small>`);
+    localStorage.setItem(LS_GPS_KEY, JSON.stringify({ lat, lon, ts: Date.now() }));
+  } catch {}
+}
+
+function loadLastGps() {
+  try {
+    const raw = localStorage.getItem(LS_GPS_KEY);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    if (obj && typeof obj.lat === "number" && typeof obj.lon === "number") return obj;
+  } catch {}
+  return null;
+}
+
+function requestGpsPosition(manual = false) {
+  if (!navigator.geolocation) {
+    if (manual) alert("Tu navegador no soporta geolocalización.");
+    return;
+  }
+  const btn = $("btn-gps");
+  if (manual) btn.classList.add("active");
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      btn.classList.remove("active");
+      const { latitude, longitude } = pos.coords;
+      if (latitude >= 39.28 && latitude <= 39.60 && longitude >= -0.54 && longitude <= -0.22) {
+        saveLastGps(latitude, longitude);
+        applyOrigin({ lat: latitude, lon: longitude, name: "Ubicación actual (GPS)", portal: "" });
+      } else if (manual) {
+        alert("Tu ubicación actual está fuera del área de València.");
+      }
+    },
+    () => {
+      btn.classList.remove("active");
+      if (manual) alert("No se pudo obtener la ubicación GPS.");
+    },
+    { enableHighAccuracy: true, timeout: 8000, maximumAge: 60000 }
+  );
+}
+
+async function initSmartGps() {
+  // 1. Immediately restore saved GPS without asking permission again
+  const saved = loadLastGps();
+  if (saved) {
+    applyOrigin({ lat: saved.lat, lon: saved.lon, name: "Ubicación actual (GPS)", portal: "" });
+  } else {
+    applyOrigin({ lat: 39.4698, lon: -0.3764, name: "Plaça de l'Ajuntament", portal: "" });
+  }
+
+  // 2. Only silently refresh GPS if permission was ALREADY granted (never prompts!)
+  if (navigator.permissions && navigator.permissions.query) {
+    try {
+      const perm = await navigator.permissions.query({ name: "geolocation" });
+      if (perm.state === "granted") {
+        // Refresh silently only if saved is older than 2 min
+        if (!saved || Date.now() - saved.ts > 120000) {
+          requestGpsPosition(false);
         }
-      });
-      marker.addTo(stopsLayer);
-    }
-  } catch (e) {
-    console.warn("Nearby stops error:", e);
+      }
+    } catch {}
   }
 }
 
-// Traffic Layer (MapServer/192 via /api/traffic)
-function trafficColor(estado) {
-  if (estado === 0 || estado === 5) return "#22c55e";
-  if (estado === 1 || estado === 6) return "#f59e0b";
-  if (estado === 2 || estado === 7) return "#ef4444";
-  if (estado === 3 || estado === 8) return "#111827";
-  return "#94a3b8";
-}
+$("btn-gps").addEventListener("click", () => requestGpsPosition(true));
 
-const ESTADO_TEXT = {
-  0: "Fluido",
-  1: "Denso",
-  2: "Congestionado",
-  3: "Cortado",
-  4: "Sin datos",
-  5: "Fluido (túnel)",
-  6: "Denso (túnel)",
-  7: "Congestionado (túnel)",
-  8: "Cortado (túnel)",
-  9: "Sin datos",
-};
+// ---------- Bilingual Address + Portal Autocomplete ----------
 
-async function loadTrafficLayer() {
-  try {
-    const resp = await fetch("/api/traffic");
-    const data = await resp.json();
-    trafficLayer.clearLayers();
-    L.geoJSON(data.geojson, {
-      style: (feat) => {
-        const est = feat.properties?.estado;
-        return {
-          color: trafficColor(est),
-          weight: est === 2 || est === 3 || est === 7 || est === 8 ? 5 : 3,
-          opacity: est === null || est === 4 || est === 9 ? 0.25 : 0.78,
-        };
-      },
-      onEachFeature: (feat, layer) => {
-        const p = feat.properties || {};
-        const lbl = ESTADO_TEXT[p.estado] || "Sin datos";
-        layer.bindPopup(`<b>${p.denominacion || "Tramo"}</b><br>Estado: <b>${lbl}</b>`);
-      },
-    }).addTo(trafficLayer);
-  } catch (e) {
-    console.warn("Traffic load error:", e);
-  }
-}
-
-// Autocomplete Geocode (València bounded)
-function setupAutocomplete(inputEl, sugEl, onSelect) {
+function setupAddressSearch(inputEl, portalEl, sugEl, onSelect) {
   let timer = null;
-  inputEl.addEventListener("input", () => {
-    clearTimeout(timer);
+
+  async function runSearch(autoPickFirst = false) {
     const q = inputEl.value.trim();
+    const portal = portalEl ? portalEl.value.trim() : "";
     if (q.length < 2) {
       sugEl.classList.add("hidden");
       return;
     }
-    timer = setTimeout(async () => {
-      try {
-        const resp = await fetch(`/api/geocode?q=${encodeURIComponent(q)}`);
-        const data = await resp.json();
-        const items = data.results || [];
-        if (!items.length) {
-          sugEl.classList.add("hidden");
-          return;
-        }
-        sugEl.innerHTML = items
-          .map(
-            (it, idx) => `
-          <div class="suggestion-item" data-idx="${idx}">
-            <div class="s-title">${it.kind === "stop" ? "🚏 " : "📍 "}${it.label}</div>
-            <div class="s-sub">${it.sublabel}</div>
-          </div>`
-          )
-          .join("");
+    try {
+      const params = new URLSearchParams({ q });
+      if (portal) params.set("portal", portal);
+      const data = await apiFetch(`/api/geocode?${params}`);
+      const items = data.results || [];
+      if (!items.length) {
+        sugEl.innerHTML = `<div class="suggestion-item"><div class="s-sub">Sin resultados en València</div></div>`;
         sugEl.classList.remove("hidden");
-        sugEl.querySelectorAll(".suggestion-item").forEach((el) => {
-          el.addEventListener("click", () => {
-            const picked = items[Number(el.dataset.idx)];
-            inputEl.value = picked.label;
-            sugEl.classList.add("hidden");
-            onSelect({ lat: picked.lat, lon: picked.lon, name: picked.label });
-          });
-        });
-      } catch {
-        sugEl.classList.add("hidden");
+        return;
       }
-    }, 260);
+
+      if (autoPickFirst && items[0]) {
+        const picked = items[0];
+        inputEl.value = picked.label;
+        if (portalEl && picked.portal) portalEl.value = picked.portal;
+        sugEl.classList.add("hidden");
+        onSelect({ lat: picked.lat, lon: picked.lon, name: picked.label, portal: picked.portal || portal });
+        return;
+      }
+
+      sugEl.innerHTML = items
+        .map(
+          (it, idx) => `
+          <div class="suggestion-item" data-idx="${idx}">
+            <div class="s-title">
+              <span>${escapeHtml(it.label)}</span>
+              ${it.exact_portal ? `<span class="s-badge">PORTAL</span>` : it.kind === "stop" ? `<span class="s-badge">EMT</span>` : ""}
+            </div>
+            <div class="s-sub">${escapeHtml(it.sublabel)}</div>
+          </div>`
+        )
+        .join("");
+      sugEl.classList.remove("hidden");
+      sugEl.querySelectorAll(".suggestion-item").forEach((el) => {
+        el.addEventListener("click", () => {
+          const picked = items[Number(el.dataset.idx)];
+          inputEl.value = picked.label;
+          if (portalEl && picked.portal) portalEl.value = picked.portal;
+          sugEl.classList.add("hidden");
+          onSelect({ lat: picked.lat, lon: picked.lon, name: picked.label, portal: picked.portal || portal });
+        });
+      });
+    } catch {
+      sugEl.classList.add("hidden");
+    }
+  }
+
+  inputEl.addEventListener("input", () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => runSearch(false), 260);
   });
 
+  if (portalEl) {
+    portalEl.addEventListener("input", () => {
+      if (inputEl.value.trim().length >= 2) {
+        clearTimeout(timer);
+        timer = setTimeout(() => runSearch(false), 320);
+      }
+    });
+    portalEl.addEventListener("change", () => {
+      if (inputEl.value.trim().length >= 2 && portalEl.value.trim()) {
+        runSearch(true);
+      }
+    });
+  }
+
   document.addEventListener("click", (e) => {
-    if (!sugEl.contains(e.target) && e.target !== inputEl) {
+    if (!sugEl.contains(e.target) && e.target !== inputEl && e.target !== portalEl) {
       sugEl.classList.add("hidden");
     }
   });
 }
 
-setupAutocomplete(originInput, originSug, (loc) => {
+// Helper: if user typed text without clicking dropdown, resolve it cleanly before routing
+async function ensureResolved(loc, inputEl, portalEl) {
+  const text = inputEl.value.trim();
+  const portal = portalEl ? portalEl.value.trim() : "";
+  if (loc && loc.name === text && (loc.portal || "") === portal) {
+    return loc;
+  }
+  if (!text) return null;
+  const params = new URLSearchParams({ q: text });
+  if (portal) params.set("portal", portal);
+  const data = await apiFetch(`/api/geocode?${params}`);
+  const first = (data.results || [])[0];
+  if (!first) return null;
+  inputEl.value = first.label;
+  if (portalEl && first.portal) portalEl.value = first.portal;
+  return { lat: first.lat, lon: first.lon, name: first.label, portal: first.portal || portal };
+}
+
+setupAddressSearch($("origin-input"), $("origin-portal"), $("origin-suggestions"), (loc) => {
   state.origin = loc;
-  renderPins();
-  map.panTo([loc.lat, loc.lon]);
-  loadNearbyStops(loc.lat, loc.lon);
 });
-
-setupAutocomplete(destInput, destSug, (loc) => {
+setupAddressSearch($("dest-input"), $("dest-portal"), $("dest-suggestions"), (loc) => {
   state.dest = loc;
-  renderPins();
-  calculateRoutes();
+});
+setupAddressSearch($("plan-origin-input"), $("plan-origin-portal"), $("plan-origin-suggestions"), (loc) => {
+  state.planOrigin = loc;
+});
+setupAddressSearch($("plan-dest-input"), $("plan-dest-portal"), $("plan-dest-suggestions"), (loc) => {
+  state.planDest = loc;
+});
+setupAddressSearch($("fav-route-origin"), $("fav-route-origin-portal"), $("fav-route-origin-sug"), (loc) => {
+  state.favFormOrigin = loc;
+});
+setupAddressSearch($("fav-route-dest"), $("fav-route-dest-portal"), $("fav-route-dest-sug"), (loc) => {
+  state.favFormDest = loc;
+});
+setupAddressSearch($("fav-place-addr"), $("fav-place-portal"), $("fav-place-addr-sug"), (loc) => {
+  state.favFormPlace = loc;
 });
 
-// Geolocation API
-function detectGPS(silent = false) {
-  if (!navigator.geolocation) {
-    if (!silent) alert("Tu navegador no soporta geolocalización.");
-    return;
-  }
-  btnGps.textContent = "…";
-  navigator.geolocation.getCurrentPosition(
-    (pos) => {
-      btnGps.textContent = "◎";
-      const { latitude, longitude } = pos.coords;
-      // Only adopt GPS if user is reasonably inside València area
-      if (latitude >= 39.30 && latitude <= 39.58 && longitude >= -0.52 && longitude <= -0.25) {
-        state.origin = { lat: latitude, lon: longitude, name: "Mi ubicación (GPS)" };
-        originInput.value = state.origin.name;
-        map.setView([latitude, longitude], 15);
-        renderPins();
-        loadNearbyStops(latitude, longitude);
-      } else if (!silent) {
-        alert("Tu GPS está fuera del área metropolitana de València. Usando Plaça de l'Ajuntament como origen.");
-      }
-    },
-    () => {
-      btnGps.textContent = "◎";
-      if (!silent) alert("No se pudo obtener tu ubicación GPS.");
-    },
-    { enableHighAccuracy: true, timeout: 8000 }
-  );
-}
+$("btn-swap").addEventListener("click", () => {
+  const tmpLoc = state.origin;
+  const tmpVal = $("origin-input").value;
+  const tmpPortal = $("origin-portal").value;
 
-btnGps.addEventListener("click", () => detectGPS(false));
-
-btnSwap.addEventListener("click", () => {
-  if (!state.origin || !state.dest) return;
-  const tmp = state.origin;
   state.origin = state.dest;
-  state.dest = tmp;
-  originInput.value = state.origin.name;
-  destInput.value = state.dest.name;
-  renderPins();
-  calculateRoutes();
+  $("origin-input").value = $("dest-input").value;
+  $("origin-portal").value = $("dest-portal").value;
+
+  state.dest = tmpLoc;
+  $("dest-input").value = tmpVal;
+  $("dest-portal").value = tmpPortal;
 });
 
-btnTraffic.addEventListener("click", async () => {
-  state.trafficVisible = !state.trafficVisible;
-  btnTraffic.classList.toggle("active", state.trafficVisible);
-  trafficLegend.classList.toggle("hidden", !state.trafficVisible);
-  if (state.trafficVisible) {
-    await loadTrafficLayer();
-    trafficLayer.addTo(map);
-  } else {
-    map.removeLayer(trafficLayer);
-  }
-});
+// ---------- Route Cards Renderer (Shared by Route & Plan Views) ----------
 
-btnStops.addEventListener("click", () => {
-  state.stopsVisible = !state.stopsVisible;
-  btnStops.classList.toggle("active", state.stopsVisible);
-  if (state.stopsVisible) {
-    stopsLayer.addTo(map);
-    if (state.origin) loadNearbyStops(state.origin.lat, state.origin.lon);
-  } else {
-    map.removeLayer(stopsLayer);
-  }
-});
-
-btnPickMap.addEventListener("click", () => {
-  state.pickMode = !state.pickMode;
-  btnPickMap.classList.toggle("active", state.pickMode);
-  map.getContainer().style.cursor = state.pickMode ? "crosshair" : "";
-});
-
-map.on("click", (e) => {
-  if (!state.pickMode) return;
-  state.pickMode = false;
-  btnPickMap.classList.remove("active");
-  map.getContainer().style.cursor = "";
-  const { lat, lng } = e.latlng;
-  state.dest = { lat, lon: lng, name: `Punto (${lat.toFixed(4)}, ${lng.toFixed(4)})` };
-  destInput.value = state.dest.name;
-  renderPins();
-  calculateRoutes();
-});
-
-// Quick demo chips
-document.querySelectorAll(".quick-chip").forEach((chip) => {
-  chip.addEventListener("click", () => {
-    state.origin = {
-      lat: Number(chip.dataset.olat),
-      lon: Number(chip.dataset.olon),
-      name: chip.dataset.oname,
-    };
-    state.dest = {
-      lat: Number(chip.dataset.dlat),
-      lon: Number(chip.dataset.dlon),
-      name: chip.dataset.dname,
-    };
-    originInput.value = state.origin.name;
-    destInput.value = state.dest.name;
-    renderPins();
-    loadNearbyStops(state.origin.lat, state.origin.lon);
-    calculateRoutes();
-  });
-});
-
-btnCalc.addEventListener("click", calculateRoutes);
-transferPref.addEventListener("change", () => {
-  if (state.origin && state.dest) calculateRoutes();
-});
-
-// Draw Selected Route on Map
-function renderRouteOnMap(option) {
-  routeLayer.clearLayers();
-  if (!option) return;
-  const allCoords = [];
-
-  for (const leg of option.legs) {
-    if (!leg.coords || leg.coords.length < 2) continue;
-    allCoords.push(...leg.coords);
-    if (leg.type === "walk") {
-      L.polyline(leg.coords, {
-        color: "#38bdf8",
-        weight: 4,
-        dashArray: "6 8",
-        opacity: 0.9,
-      }).addTo(routeLayer);
-    } else if (leg.type === "bus") {
-      // White halo + official EMT color line
-      L.polyline(leg.coords, { color: "#ffffff", weight: 8, opacity: 0.85 }).addTo(routeLayer);
-      L.polyline(leg.coords, { color: leg.color || "#e30613", weight: 5, opacity: 1 }).addTo(routeLayer);
-
-      // Boarding & Alighting stop dots
-      const startPt = leg.coords[0];
-      const endPt = leg.coords[leg.coords.length - 1];
-      L.circleMarker(startPt, {
-        radius: 6,
-        fillColor: "#ffffff",
-        color: leg.color || "#e30613",
-        weight: 3,
-        fillOpacity: 1,
-      })
-        .bindPopup(`<b>Subir: ${leg.from_name}</b><br>Líneas: ${leg.common_lines.join(", ")}<br>Espera: ${leg.eta_label}`)
-        .addTo(routeLayer);
-
-      L.circleMarker(endPt, {
-        radius: 6,
-        fillColor: "#facc15",
-        color: "#0f172a",
-        weight: 2.5,
-        fillOpacity: 1,
-      })
-        .bindPopup(`<b>Bajar: ${leg.to_name}</b>`)
-        .addTo(routeLayer);
-    }
-  }
-
-  if (allCoords.length >= 2) {
-    map.fitBounds(L.latLngBounds(allCoords), { padding: [36, 36] });
-  }
-}
-
-function badgeClass(badge) {
-  const b = badge.toLowerCase();
-  if (b.includes("rápida")) return "badge-fast";
-  if (b.includes("directa")) return "badge-direct";
-  return "badge-alt";
-}
-
-function renderResults() {
-  if (!state.options.length) {
-    resultsEl.innerHTML = `<div class="empty-state"><strong>Sin rutas disponibles</strong><p>Prueba con otro punto dentro de València.</p></div>`;
+function renderRouteCards(containerEl, options, selectedIdx, onSelect, context) {
+  if (!options.length) {
+    containerEl.innerHTML = `
+      <div class="empty-box">
+        <p class="empty-title">SIN RUTAS DISPONIBLES</p>
+        <p class="empty-desc">Comprueba que origen y destino estén dentro del área de EMT València.</p>
+      </div>`;
     return;
   }
 
-  resultsEl.innerHTML = state.options
+  containerEl.innerHTML = options
     .map((opt, idx) => {
-      const isSelected = idx === state.selectedIdx;
+      const isSelected = idx === selectedIdx;
       const busLegs = opt.legs.filter((l) => l.type === "bus");
-      const pillsHtml = busLegs
-        .map((bl) => {
-          const group = (bl.common_lines || [bl.line])
-            .map((ln) => `<span class="line-pill" style="background:${bl.color || "#e30613"}">${ln}</span>`)
+      const linesHtml = busLegs
+        .map((bl, bi) => {
+          const grp = (bl.common_lines || [bl.line])
+            .map((ln) => `<span class="line-box ${bi > 0 ? "alt" : ""}">${escapeHtml(ln)}</span>`)
             .join(`<span class="line-sep">/</span>`);
-          return group;
+          return grp;
         })
-        .join(`<span class="line-sep">→</span>`);
+        .join(`<span class="line-sep">&rarr;</span>`);
 
       const usesSae = busLegs.some((b) => b.wait_source === "sae");
       const hasBusLane = busLegs.some((b) => b.has_bus_lane);
+      const isPrimary = idx === 0;
+
       const alertsHtml = (opt.alerts || []).length
-        ? `<div class="alert-box">⚠️ Tráfico en ruta: ${opt.alerts
-            .slice(0, 2)
-            .map((a) => `${a.street} (${a.label}${a.bus_lane_mitigated ? ", mitigado por carril bus" : ""})`)
-            .join(" · ")}</div>`
+        ? `<div class="alert-strip">${ICONS.traffic}<span>${escapeHtml(
+            opt.alerts
+              .slice(0, 2)
+              .map((a) => `${a.street} (${a.label}${a.bus_lane_mitigated ? ", atenuado carril bus" : ""})`)
+              .join(" · ")
+          )}</span></div>`
         : "";
 
-      const legsHtml = isSelected
-        ? `<div class="legs-detail">
+      const detailHtml = isSelected
+        ? `
+          <div class="legs-detail">
             ${opt.legs
               .map((leg) => {
                 if (leg.type === "walk") {
-                  return `<div class="leg-item">
-                    <div class="leg-icon">🚶</div>
-                    <div class="leg-body">
-                      <b>${leg.is_transfer ? "Transbordo a pie" : "Camina"}</b> hasta ${leg.to_name}
-                      <div class="leg-meta">${leg.duration_min} min · ${leg.distance_m} m</div>
-                    </div>
-                  </div>`;
+                  return `
+                    <div class="leg-row">
+                      <div class="leg-ico-box">${ICONS.walk}</div>
+                      <div class="leg-content">
+                        <div class="leg-title">${leg.is_transfer ? "Transbordo a pie" : "Caminar"} &rarr; ${escapeHtml(leg.to_name)}</div>
+                        <div class="leg-meta">${leg.duration_min} min · ${leg.distance_m} m</div>
+                      </div>
+                    </div>`;
                 }
                 const etas = (leg.common_line_etas || [])
                   .map((e) => `L${e.line}: ${e.eta_label}`)
                   .join(" · ");
-                return `<div class="leg-item">
-                  <div class="leg-icon">🚌</div>
-                  <div class="leg-body">
-                    <b>${leg.common_lines.length > 1 ? `Primero de (${leg.common_lines.join(", ")})` : `Línea ${leg.line}`}</b>
-                    · ${leg.from_name} → ${leg.to_name}
-                    <div class="leg-meta">Espera: <b>${leg.eta_label}</b> · En bus: ${leg.duration_min} min (${leg.stops_count} paradas)${
-                      leg.traffic_delay_min > 0 ? ` · +${leg.traffic_delay_min} min tráfico` : ""
-                    }${leg.has_bus_lane ? " · 🛡️ Carril bus" : ""}</div>
-                    ${leg.common_lines.length > 1 ? `<div class="leg-meta">${etas}</div>` : ""}
-                  </div>
-                </div>`;
+                return `
+                  <div class="leg-row">
+                    <div class="leg-ico-box">${ICONS.bus}</div>
+                    <div class="leg-content">
+                      <div class="leg-title">${
+                        leg.common_lines.length > 1
+                          ? `Primero de (${escapeHtml(leg.common_lines.join(", "))})`
+                          : `Línea ${escapeHtml(leg.line)}`
+                      } · ${escapeHtml(leg.from_name)} &rarr; ${escapeHtml(leg.to_name)}</div>
+                      <div class="leg-meta">Espera: ${escapeHtml(leg.eta_label)} · Trayecto: ${leg.duration_min} min (${leg.stops_count} paradas)${
+                        leg.traffic_delay_min > 0 ? ` · +${leg.traffic_delay_min} min tráfico` : ""
+                      }${leg.has_bus_lane ? " · Carril bus" : ""}</div>
+                      ${leg.common_lines.length > 1 ? `<div class="leg-meta">${escapeHtml(etas)}</div>` : ""}
+                    </div>
+                  </div>`;
               })
               .join("")}
+          </div>
+          <div class="card-actions">
+            <button class="btn-secondary btn-open-route-map" type="button">${ICONS.map} VER EN MAPA</button>
+            <button class="btn-secondary btn-save-route-fav" type="button">${ICONS.star} GUARDAR FAVORITO</button>
           </div>`
         : "";
 
       return `
         <article class="route-card ${isSelected ? "selected" : ""}" data-idx="${idx}">
-          <div class="card-top">
+          <div class="card-header">
             <div>
-              <span class="badge ${badgeClass(opt.badge)}">${opt.badge}</span>
-              <div class="line-pills">${pillsHtml}</div>
+              <span class="card-badge ${isPrimary ? "primary" : ""}">${escapeHtml(opt.badge)}</span>
+              <div class="line-row">${linesHtml}</div>
             </div>
-            <div class="total-time">${Math.round(opt.total_min)} <small>min</small></div>
+            <div class="card-time-block">
+              <div class="card-minutes">${Math.round(opt.total_min)}<small> min</small></div>
+              <div class="card-clock">${escapeHtml(opt.departure_time || "")} &rarr; ${escapeHtml(opt.arrival_time || "")}</div>
+            </div>
           </div>
-          <div class="card-summary">${opt.summary}</div>
-          <div class="metrics-row">
-            <span class="metric-chip">🚶 ${opt.walk_min} min</span>
-            <span class="metric-chip ${usesSae ? "sae" : ""}">⏱️ ${opt.wait_min} min ${usesSae ? "(SAE)" : "(GTFS)"}</span>
-            <span class="metric-chip">🚌 ${opt.bus_min} min</span>
-            ${opt.traffic_delay_min > 0 ? `<span class="metric-chip warn">🚦 +${opt.traffic_delay_min} min</span>` : ""}
-            ${hasBusLane ? `<span class="metric-chip lane">🛡️ Carril bus</span>` : ""}
+          <div class="card-summary">${escapeHtml(opt.summary)}</div>
+          <div class="metrics-grid">
+            <span class="metric-item">${ICONS.walk} ${opt.walk_min}m</span>
+            <span class="metric-item ${usesSae ? "emph" : ""}">${ICONS.clock} ${opt.wait_min}m ${usesSae ? "SAE" : "GTFS"}</span>
+            <span class="metric-item">${ICONS.bus} ${opt.bus_min}m</span>
+            ${opt.traffic_delay_min > 0 ? `<span class="metric-item emph">${ICONS.traffic} +${opt.traffic_delay_min}m</span>` : ""}
+            ${hasBusLane ? `<span class="metric-item">${ICONS.lane} BUS</span>` : ""}
           </div>
           ${alertsHtml}
-          ${legsHtml}
+          ${detailHtml}
         </article>`;
     })
     .join("");
 
-  resultsEl.querySelectorAll(".route-card").forEach((card) => {
-    card.addEventListener("click", () => {
-      state.selectedIdx = Number(card.dataset.idx);
-      renderResults();
-      renderRouteOnMap(state.options[state.selectedIdx]);
+  containerEl.querySelectorAll(".route-card").forEach((card) => {
+    card.addEventListener("click", (e) => {
+      if (e.target.closest("button")) return;
+      const idx = Number(card.dataset.idx);
+      onSelect(idx);
     });
   });
+
+  const mapBtn = containerEl.querySelector(".btn-open-route-map");
+  if (mapBtn) {
+    mapBtn.addEventListener("click", () => {
+      openRouteMapModal(options[selectedIdx], context.origin, context.dest);
+    });
+  }
+
+  const saveBtn = containerEl.querySelector(".btn-save-route-fav");
+  if (saveBtn) {
+    saveBtn.addEventListener("click", async () => {
+      const defName = `${context.origin.name.split(",")[0]} -> ${context.dest.name.split(",")[0]}`;
+      const name = prompt("Nombre para este trayecto favorito:", defName);
+      if (!name) return;
+      try {
+        const res = await apiFetch("/api/favorites/routes", {
+          method: "POST",
+          body: JSON.stringify({
+            name: name.trim(),
+            origin_name: context.origin.name,
+            origin_lat: context.origin.lat,
+            origin_lon: context.origin.lon,
+            dest_name: context.dest.name,
+            dest_lat: context.dest.lat,
+            dest_lon: context.dest.lon,
+            default_time: context.defaultTime || null,
+          }),
+        });
+        state.favRoutes.unshift(res.route);
+        saveFavsMirror();
+        saveBtn.textContent = "GUARDADO";
+        saveBtn.disabled = true;
+      } catch (err) {
+        alert(err.message);
+      }
+    });
+  }
 }
 
-async function calculateRoutes() {
-  if (!state.origin || !state.dest) {
-    alert("Selecciona un origen y un destino en València.");
-    return;
-  }
-  btnCalc.disabled = true;
-  btnCalc.textContent = "Calculando…";
-  statusBar.classList.remove("hidden");
-  statusBar.textContent = "Consultando SAE en tiempo real y estado del tráfico…";
+// ---------- Calculate Live Route (View 1) ----------
+
+async function calculateLiveRoute() {
+  const btn = $("btn-calc");
+  const statusEl = $("status-bar");
+  btn.disabled = true;
+  btn.textContent = "...";
+  statusEl.classList.remove("hidden");
+  statusEl.textContent = "Consultando SAE en vivo y tráfico...";
 
   try {
+    state.origin = await ensureResolved(state.origin, $("origin-input"), $("origin-portal"));
+    state.dest = await ensureResolved(state.dest, $("dest-input"), $("dest-portal"));
+    if (!state.origin || !state.dest) {
+      statusEl.textContent = "Indica un origen y un destino válidos en València.";
+      return;
+    }
+
     const params = new URLSearchParams({
       origin_lat: state.origin.lat,
       origin_lon: state.origin.lon,
       dest_lat: state.dest.lat,
       dest_lon: state.dest.lon,
-      transfer_penalty: transferPref.value,
+      transfer_penalty: $("transfer-pref").value,
     });
-    const resp = await fetch(`/api/route?${params}`);
-    const data = await resp.json();
+    const data = await apiFetch(`/api/route?${params}`);
     state.options = data.options || [];
     state.selectedIdx = 0;
 
     const m = data.meta || {};
-    statusBar.innerHTML = `<span>⚡ ${m.compute_ms || 0} ms · ${m.sae_stops_ok || 0}/${m.sae_stops_queried || 0} paradas SAE</span><span>🚶 Directo a pie: ${m.direct_walk_min || "-"} min</span>`;
-    renderResults();
-    if (state.options.length) {
-      renderRouteOnMap(state.options[0]);
-    }
-  } catch (e) {
-    statusBar.textContent = "Error al calcular la ruta. Comprueba la conexión.";
-    console.error(e);
+    statusEl.innerHTML = `<span>${m.compute_ms || 0} ms · ${m.sae_stops_ok || 0}/${m.sae_stops_queried || 0} paradas SAE</span><span>A pie: ${m.direct_walk_min || "-"} min</span>`;
+
+    const rerender = (idx) => {
+      state.selectedIdx = idx;
+      renderRouteCards($("results"), state.options, state.selectedIdx, rerender, {
+        origin: state.origin,
+        dest: state.dest,
+      });
+    };
+    rerender(0);
+  } catch (err) {
+    statusEl.textContent = err.message || "Error al calcular la ruta.";
   } finally {
-    btnCalc.disabled = false;
-    btnCalc.textContent = "Calcular";
+    btn.disabled = false;
+    btn.textContent = "CALCULAR";
   }
 }
 
-// Register PWA Service Worker
-if ("serviceWorker" in navigator) {
-  window.addEventListener("load", () => {
-    navigator.serviceWorker.register("/sw.js").catch(() => {});
+$("btn-calc").addEventListener("click", calculateLiveRoute);
+$("transfer-pref").addEventListener("change", () => {
+  if (state.origin && state.dest && state.options.length) calculateLiveRoute();
+});
+
+// ---------- Plan Scheduled Route (View 2) ----------
+
+function initPlanDefaults() {
+  const now = new Date();
+  now.setMinutes(now.getMinutes() + 45);
+  const yyyy = now.getFullYear();
+  const mm = String(now.getMonth() + 1).padStart(2, "0");
+  const dd = String(now.getDate()).padStart(2, "0");
+  const hh = String(now.getHours()).padStart(2, "0");
+  const min = String(now.getMinutes()).padStart(2, "0");
+  $("plan-date").value = `${yyyy}-${mm}-${dd}`;
+  $("plan-time").value = `${hh}:${min}`;
+}
+
+$("btn-plan-use-current").addEventListener("click", () => {
+  if (!state.origin) return;
+  state.planOrigin = { ...state.origin };
+  $("plan-origin-input").value = state.origin.name;
+  $("plan-origin-portal").value = state.origin.portal || "";
+});
+
+async function calculatePlannedRoute() {
+  const btn = $("btn-plan-calc");
+  const statusEl = $("plan-status-bar");
+  btn.disabled = true;
+  btn.textContent = "ESTIMANDO...";
+  statusEl.classList.remove("hidden");
+  statusEl.textContent = "Calculando estimación para la hora elegida...";
+
+  try {
+    state.planOrigin = await ensureResolved(state.planOrigin, $("plan-origin-input"), $("plan-origin-portal"));
+    state.planDest = await ensureResolved(state.planDest, $("plan-dest-input"), $("plan-dest-portal"));
+    if (!state.planOrigin || !state.planDest) {
+      statusEl.textContent = "Indica origen y destino válidos en València.";
+      return;
+    }
+
+    const depTime = $("plan-time").value;
+    const depDate = $("plan-date").value;
+    const params = new URLSearchParams({
+      origin_lat: state.planOrigin.lat,
+      origin_lon: state.planOrigin.lon,
+      dest_lat: state.planDest.lat,
+      dest_lon: state.planDest.lon,
+      transfer_penalty: "3.0",
+    });
+    if (depTime) params.set("departure_time", depTime);
+    if (depDate) params.set("departure_date", depDate);
+
+    const data = await apiFetch(`/api/route?${params}`);
+    state.planOptions = data.options || [];
+    state.planSelectedIdx = 0;
+
+    const m = data.meta || {};
+    const modeLbl = m.mode === "realtime" ? "SAE EN VIVO" : "HORARIO GTFS + TRÁFICO ACTUAL";
+    statusEl.innerHTML = `<span>SALIDA ${escapeHtml(m.planned_time || depTime)} · ${modeLbl}</span><span>${m.compute_ms || 0} ms</span>`;
+
+    const rerender = (idx) => {
+      state.planSelectedIdx = idx;
+      renderRouteCards($("plan-results"), state.planOptions, state.planSelectedIdx, rerender, {
+        origin: state.planOrigin,
+        dest: state.planDest,
+        defaultTime: depTime,
+      });
+    };
+    rerender(0);
+  } catch (err) {
+    statusEl.textContent = err.message || "Error al estimar la ruta.";
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "ESTIMAR MULTITRAYECTO";
+  }
+}
+
+$("btn-plan-calc").addEventListener("click", calculatePlannedRoute);
+
+// ---------- Favorites (View 3 + Quick Strip) ----------
+
+async function loadFavorites() {
+  const local = loadFavsMirror();
+  try {
+    const server = await apiFetch("/api/favorites");
+    // Merge server favorites with local mirror (protects against Render free-tier sleep)
+    const serverPlaces = server.places || [];
+    const serverRoutes = server.routes || [];
+    state.favPlaces = serverPlaces.length ? serverPlaces : local.places;
+    state.favRoutes = serverRoutes.length ? serverRoutes : local.routes;
+    saveFavsMirror();
+  } catch {
+    state.favPlaces = local.places;
+    state.favRoutes = local.routes;
+  }
+  renderRoutePlacesStrip();
+  renderFavorites();
+}
+
+function renderRoutePlacesStrip() {
+  const strip = $("route-places-strip");
+  if (!state.favPlaces.length) {
+    strip.classList.add("hidden");
+    return;
+  }
+  strip.classList.remove("hidden");
+  strip.innerHTML = state.favPlaces
+    .map(
+      (p, idx) =>
+        `<button class="place-chip" type="button" data-idx="${idx}" title="Fijar como destino">${escapeHtml(p.label)}</button>`
+    )
+    .join("");
+  strip.querySelectorAll(".place-chip").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const p = state.favPlaces[Number(btn.dataset.idx)];
+      applyDest({ lat: p.lat, lon: p.lon, name: p.address, portal: "" });
+    });
   });
 }
 
-// Initial state
-originInput.value = state.origin.name;
-renderPins();
-loadNearbyStops(state.origin.lat, state.origin.lon);
-detectGPS(true);
+function renderFavorites() {
+  const routesEl = $("fav-routes-list");
+  if (!state.favRoutes.length) {
+    routesEl.innerHTML = `<div class="empty-box"><p class="empty-desc">Aún no tienes trayectos favoritos. Pulsa "+ AÑADIR" o guarda cualquier ruta tras calcularla.</p></div>`;
+  } else {
+    routesEl.innerHTML = state.favRoutes
+      .map(
+        (r, idx) => `
+        <div class="fav-card" data-route-idx="${idx}">
+          <div class="fav-top">
+            <div>
+              <div class="fav-title">${escapeHtml(r.name)}</div>
+              <div class="fav-sub">${escapeHtml(r.origin_name)} &rarr; ${escapeHtml(r.dest_name)}${
+                r.default_time ? ` · Habitual ${escapeHtml(r.default_time)}` : ""
+              }</div>
+            </div>
+            <button class="btn-mini btn-del-fav-route" data-id="${r.id}" type="button" title="Eliminar">${ICONS.trash}</button>
+          </div>
+          <div class="fav-live-box hidden" id="fav-live-${idx}"></div>
+          <div class="fav-actions">
+            <button class="btn-primary btn-check-fav-now" data-idx="${idx}" type="button">ESTADO AHORA</button>
+            <button class="btn-secondary btn-open-fav-route" data-idx="${idx}" type="button">ABRIR EN RUTA</button>
+            <button class="btn-secondary btn-plan-fav-route" data-idx="${idx}" type="button">PLANIFICAR HORA</button>
+          </div>
+        </div>`
+      )
+      .join("");
+
+    routesEl.querySelectorAll(".btn-check-fav-now").forEach((b) => {
+      b.addEventListener("click", () => checkFavoriteNow(Number(b.dataset.idx)));
+    });
+    routesEl.querySelectorAll(".btn-open-fav-route").forEach((b) => {
+      b.addEventListener("click", () => {
+        const r = state.favRoutes[Number(b.dataset.idx)];
+        applyOrigin({ lat: r.origin_lat, lon: r.origin_lon, name: r.origin_name, portal: "" });
+        applyDest({ lat: r.dest_lat, lon: r.dest_lon, name: r.dest_name, portal: "" });
+        switchView("route");
+        calculateLiveRoute();
+      });
+    });
+    routesEl.querySelectorAll(".btn-plan-fav-route").forEach((b) => {
+      b.addEventListener("click", () => {
+        const r = state.favRoutes[Number(b.dataset.idx)];
+        state.planOrigin = { lat: r.origin_lat, lon: r.origin_lon, name: r.origin_name, portal: "" };
+        state.planDest = { lat: r.dest_lat, lon: r.dest_lon, name: r.dest_name, portal: "" };
+        $("plan-origin-input").value = r.origin_name;
+        $("plan-dest-input").value = r.dest_name;
+        if (r.default_time) $("plan-time").value = r.default_time;
+        switchView("plan");
+        calculatePlannedRoute();
+      });
+    });
+    routesEl.querySelectorAll(".btn-del-fav-route").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const id = Number(b.dataset.id);
+        await apiFetch(`/api/favorites/routes/${id}`, { method: "DELETE" }).catch(() => {});
+        state.favRoutes = state.favRoutes.filter((x) => x.id !== id);
+        saveFavsMirror();
+        renderFavorites();
+      });
+    });
+  }
+
+  const placesEl = $("fav-places-list");
+  if (!state.favPlaces.length) {
+    placesEl.innerHTML = `<div class="empty-box"><p class="empty-desc">Añade tus direcciones habituales (Casa, Trabajo...) con calle y portal para usarlas en un toque.</p></div>`;
+  } else {
+    placesEl.innerHTML = state.favPlaces
+      .map(
+        (p, idx) => `
+        <div class="fav-card">
+          <div class="fav-top">
+            <div>
+              <div class="fav-title">${escapeHtml(p.label)}</div>
+              <div class="fav-sub">${escapeHtml(p.address)}</div>
+            </div>
+            <button class="btn-mini btn-del-fav-place" data-id="${p.id}" type="button" title="Eliminar">${ICONS.trash}</button>
+          </div>
+          <div class="fav-actions">
+            <button class="btn-secondary btn-place-origin" data-idx="${idx}" type="button">COMO ORIGEN</button>
+            <button class="btn-secondary btn-place-dest" data-idx="${idx}" type="button">COMO DESTINO</button>
+          </div>
+        </div>`
+      )
+      .join("");
+
+    placesEl.querySelectorAll(".btn-place-origin").forEach((b) => {
+      b.addEventListener("click", () => {
+        const p = state.favPlaces[Number(b.dataset.idx)];
+        applyOrigin({ lat: p.lat, lon: p.lon, name: p.address, portal: "" });
+        switchView("route");
+      });
+    });
+    placesEl.querySelectorAll(".btn-place-dest").forEach((b) => {
+      b.addEventListener("click", () => {
+        const p = state.favPlaces[Number(b.dataset.idx)];
+        applyDest({ lat: p.lat, lon: p.lon, name: p.address, portal: "" });
+        switchView("route");
+      });
+    });
+    placesEl.querySelectorAll(".btn-del-fav-place").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const id = Number(b.dataset.id);
+        await apiFetch(`/api/favorites/places/${id}`, { method: "DELETE" }).catch(() => {});
+        state.favPlaces = state.favPlaces.filter((x) => x.id !== id);
+        saveFavsMirror();
+        renderRoutePlacesStrip();
+        renderFavorites();
+      });
+    });
+  }
+}
+
+async function checkFavoriteNow(idx) {
+  const r = state.favRoutes[idx];
+  const box = $(`fav-live-${idx}`);
+  if (!r || !box) return;
+  box.classList.remove("hidden");
+  box.textContent = "Consultando SAE y tráfico en vivo...";
+  try {
+    const params = new URLSearchParams({
+      origin_lat: r.origin_lat,
+      origin_lon: r.origin_lon,
+      dest_lat: r.dest_lat,
+      dest_lon: r.dest_lon,
+    });
+    const data = await apiFetch(`/api/route?${params}`);
+    const best = (data.options || [])[0];
+    if (!best) {
+      box.textContent = "Sin rutas disponibles ahora.";
+      return;
+    }
+    box.innerHTML = `<strong>MEJOR AHORA: ${Math.round(best.total_min)} min</strong> (${best.departure_time} &rarr; ${best.arrival_time})<br>${escapeHtml(best.summary)}${
+      best.traffic_delay_min > 0 ? `<br>Retraso tráfico: +${best.traffic_delay_min} min` : ""
+    }`;
+  } catch (err) {
+    box.textContent = err.message;
+  }
+}
+
+$("btn-refresh-all-favs").addEventListener("click", () => {
+  state.favRoutes.forEach((_, idx) => checkFavoriteNow(idx));
+});
+
+$("btn-toggle-add-route").addEventListener("click", () => {
+  $("form-add-fav-route").classList.toggle("hidden");
+});
+$("btn-cancel-add-route").addEventListener("click", () => {
+  $("form-add-fav-route").classList.add("hidden");
+});
+
+$("form-add-fav-route").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    const orig = await ensureResolved(state.favFormOrigin, $("fav-route-origin"), $("fav-route-origin-portal"));
+    const dest = await ensureResolved(state.favFormDest, $("fav-route-dest"), $("fav-route-dest-portal"));
+    if (!orig || !dest) {
+      alert("Selecciona origen y destino válidos en València.");
+      return;
+    }
+    const res = await apiFetch("/api/favorites/routes", {
+      method: "POST",
+      body: JSON.stringify({
+        name: $("fav-route-name").value.trim(),
+        origin_name: orig.name,
+        origin_lat: orig.lat,
+        origin_lon: orig.lon,
+        dest_name: dest.name,
+        dest_lat: dest.lat,
+        dest_lon: dest.lon,
+        default_time: $("fav-route-time").value || null,
+      }),
+    });
+    state.favRoutes.unshift(res.route);
+    saveFavsMirror();
+    e.target.reset();
+    state.favFormOrigin = null;
+    state.favFormDest = null;
+    $("form-add-fav-route").classList.add("hidden");
+    renderFavorites();
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+$("btn-toggle-add-place").addEventListener("click", () => {
+  $("form-add-fav-place").classList.toggle("hidden");
+});
+$("btn-cancel-add-place").addEventListener("click", () => {
+  $("form-add-fav-place").classList.add("hidden");
+});
+
+$("form-add-fav-place").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  try {
+    const loc = await ensureResolved(state.favFormPlace, $("fav-place-addr"), $("fav-place-portal"));
+    if (!loc) {
+      alert("Introduce una dirección válida en València.");
+      return;
+    }
+    const res = await apiFetch("/api/favorites/places", {
+      method: "POST",
+      body: JSON.stringify({
+        label: $("fav-place-label").value.trim(),
+        address: loc.name,
+        lat: loc.lat,
+        lon: loc.lon,
+      }),
+    });
+    state.favPlaces.unshift(res.place);
+    saveFavsMirror();
+    e.target.reset();
+    state.favFormPlace = null;
+    $("form-add-fav-place").classList.add("hidden");
+    renderRoutePlacesStrip();
+    renderFavorites();
+  } catch (err) {
+    alert(err.message);
+  }
+});
+
+// ---------- Optional Map Modal (No API Key, Clean OSM + Positron Monochrome) ----------
+
+function ensureMapInitialized() {
+  if (state.map) return true;
+  if (typeof L === "undefined") {
+    alert("No se pudo cargar la librería del mapa. Comprueba tu conexión.");
+    return false;
+  }
+  state.map = L.map("map-container", { zoomControl: true }).setView(VALENCIA_CENTER, 14);
+
+  // Standard OpenStreetMap tiles (zero API key required, styled monochrome via CSS) with Carto fallback
+  const primaryTiles = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    attribution: "&copy; OpenStreetMap contributors",
+    maxZoom: 19,
+  });
+  let switchedFallback = false;
+  primaryTiles.on("tileerror", () => {
+    if (!switchedFallback) {
+      switchedFallback = true;
+      L.tileLayer("https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png", {
+        attribution: "&copy; OpenStreetMap &copy; CARTO",
+        subdomains: "abcd",
+        maxZoom: 19,
+      }).addTo(state.map);
+    }
+  });
+  primaryTiles.addTo(state.map);
+
+  state.mapTrafficLayer = L.layerGroup();
+  state.mapStopsLayer = L.layerGroup();
+  state.mapRouteLayer = L.layerGroup().addTo(state.map);
+  state.mapPickLayer = L.layerGroup().addTo(state.map);
+
+  state.map.on("click", (e) => {
+    if (!state.mapPickTarget) return;
+    const { lat, lng } = e.latlng;
+    state.mapPickedPoint = { lat, lon: lng };
+    state.mapPickLayer.clearLayers();
+    L.circleMarker([lat, lng], {
+      radius: 8,
+      fillColor: "#0a0a0a",
+      color: "#ffffff",
+      weight: 3,
+      fillOpacity: 1,
+    }).addTo(state.mapPickLayer);
+    $("map-pick-coords").textContent = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+    $("btn-confirm-map-pick").disabled = false;
+  });
+  return true;
+}
+
+function openMapModalBase(title, pickTarget = null) {
+  $("map-modal-title").textContent = title;
+  state.mapPickTarget = pickTarget;
+  state.mapPickedPoint = null;
+  $("map-pick-footer").classList.toggle("hidden", !pickTarget);
+  $("map-pick-coords").textContent = "Toca un punto en el mapa";
+  $("btn-confirm-map-pick").disabled = true;
+
+  $("map-modal").classList.remove("hidden");
+  if (!ensureMapInitialized()) {
+    $("map-modal").classList.add("hidden");
+    return false;
+  }
+  state.mapRouteLayer.clearLayers();
+  state.mapPickLayer.clearLayers();
+
+  // Critical for Leaflet inside toggled modal on mobile Safari
+  setTimeout(() => {
+    state.map.invalidateSize();
+  }, 80);
+  return true;
+}
+
+function openPickMapModal(target) {
+  if (!openMapModalBase(target === "origin" ? "ELEGIR ORIGEN" : "ELEGIR DESTINO", target)) return;
+  const focus = target === "origin" ? state.origin : state.dest || state.origin;
+  if (focus) {
+    state.map.setView([focus.lat, focus.lon], 15);
+  } else {
+    state.map.setView(VALENCIA_CENTER, 14);
+  }
+}
+
+function openRouteMapModal(option, origin, dest) {
+  openMapModalBase("MAPA DE RUTA", null);
+  const allCoords = [];
+
+  if (origin) {
+    L.circleMarker([origin.lat, origin.lon], {
+      radius: 7,
+      fillColor: "#ffffff",
+      color: "#0a0a0a",
+      weight: 3,
+      fillOpacity: 1,
+    })
+      .bindPopup(`<b>ORIGEN</b><br>${escapeHtml(origin.name)}`)
+      .addTo(state.mapRouteLayer);
+  }
+  if (dest) {
+    L.circleMarker([dest.lat, dest.lon], {
+      radius: 7,
+      fillColor: "#0a0a0a",
+      color: "#ffffff",
+      weight: 3,
+      fillOpacity: 1,
+    })
+      .bindPopup(`<b>DESTINO</b><br>${escapeHtml(dest.name)}`)
+      .addTo(state.mapRouteLayer);
+  }
+
+  for (const leg of option.legs || []) {
+    if (!leg.coords || leg.coords.length < 2) continue;
+    allCoords.push(...leg.coords);
+    if (leg.type === "walk") {
+      L.polyline(leg.coords, {
+        color: "#525252",
+        weight: 3.5,
+        dashArray: "5 7",
+        opacity: 0.9,
+      }).addTo(state.mapRouteLayer);
+    } else if (leg.type === "bus") {
+      L.polyline(leg.coords, { color: "#ffffff", weight: 7, opacity: 0.9 }).addTo(state.mapRouteLayer);
+      L.polyline(leg.coords, { color: "#0a0a0a", weight: 4.5, opacity: 1 }).addTo(state.mapRouteLayer);
+
+      L.circleMarker(leg.coords[0], {
+        radius: 6,
+        fillColor: "#ffffff",
+        color: "#0a0a0a",
+        weight: 2.5,
+        fillOpacity: 1,
+      })
+        .bindPopup(`<b>Subir: ${escapeHtml(leg.from_name)}</b><br>Líneas: ${escapeHtml(leg.common_lines.join(", "))}`)
+        .addTo(state.mapRouteLayer);
+
+      L.circleMarker(leg.coords[leg.coords.length - 1], {
+        radius: 6,
+        fillColor: "#0a0a0a",
+        color: "#ffffff",
+        weight: 2.5,
+        fillOpacity: 1,
+      })
+        .bindPopup(`<b>Bajar: ${escapeHtml(leg.to_name)}</b>`)
+        .addTo(state.mapRouteLayer);
+    }
+  }
+
+  setTimeout(() => {
+    state.map.invalidateSize();
+    if (allCoords.length >= 2) {
+      state.map.fitBounds(L.latLngBounds(allCoords), { padding: [32, 32] });
+    }
+  }, 100);
+}
+
+$("btn-pick-origin-map").addEventListener("click", () => openPickMapModal("origin"));
+$("btn-pick-dest-map").addEventListener("click", () => openPickMapModal("dest"));
+$("btn-close-map").addEventListener("click", () => $("map-modal").classList.add("hidden"));
+
+$("btn-confirm-map-pick").addEventListener("click", () => {
+  if (!state.mapPickedPoint || !state.mapPickTarget) return;
+  const loc = {
+    lat: state.mapPickedPoint.lat,
+    lon: state.mapPickedPoint.lon,
+    name: `Punto mapa (${state.mapPickedPoint.lat.toFixed(4)}, ${state.mapPickedPoint.lon.toFixed(4)})`,
+    portal: "",
+  };
+  if (state.mapPickTarget === "origin") applyOrigin(loc);
+  else applyDest(loc);
+  $("map-modal").classList.add("hidden");
+});
+
+$("btn-map-traffic").addEventListener("click", async () => {
+  state.mapTrafficOn = !state.mapTrafficOn;
+  $("btn-map-traffic").classList.toggle("active", state.mapTrafficOn);
+  if (!state.map) return;
+  if (state.mapTrafficOn) {
+    try {
+      const data = await apiFetch("/api/traffic");
+      state.mapTrafficLayer.clearLayers();
+      L.geoJSON(data.geojson, {
+        style: (feat) => {
+          const est = feat.properties?.estado;
+          // Monochrome intensity + clear dashed cut indicator
+          const color =
+            est === 3 || est === 8
+              ? "#0a0a0a"
+              : est === 2 || est === 7
+              ? "#262626"
+              : est === 1 || est === 6
+              ? "#737373"
+              : "#a3a3a3";
+          return {
+            color,
+            weight: est === 2 || est === 3 || est === 7 || est === 8 ? 4.5 : 2.5,
+            dashArray: est === 3 || est === 8 ? "4 4" : null,
+            opacity: est === null || est === 4 || est === 9 ? 0.2 : 0.85,
+          };
+        },
+        onEachFeature: (feat, layer) => {
+          const p = feat.properties || {};
+          const labels = { 0: "Fluido", 1: "Denso", 2: "Congestionado", 3: "Cortado", 5: "Fluido", 6: "Denso", 7: "Congestionado", 8: "Cortado" };
+          layer.bindPopup(`<b>${escapeHtml(p.denominacion || "Tramo")}</b><br>Estado: ${labels[p.estado] || "Sin datos"}`);
+        },
+      }).addTo(state.mapTrafficLayer);
+      state.mapTrafficLayer.addTo(state.map);
+    } catch {}
+  } else {
+    state.map.removeLayer(state.mapTrafficLayer);
+  }
+});
+
+$("btn-map-stops").addEventListener("click", async () => {
+  state.mapStopsOn = !state.mapStopsOn;
+  $("btn-map-stops").classList.toggle("active", state.mapStopsOn);
+  if (!state.map) return;
+  if (state.mapStopsOn) {
+    try {
+      const c = state.map.getCenter();
+      const data = await apiFetch(`/api/stops/nearby?lat=${c.lat}&lon=${c.lng}&radius_m=600&limit=18`);
+      state.mapStopsLayer.clearLayers();
+      for (const s of data.stops || []) {
+        const mk = L.circleMarker([s.lat, s.lon], {
+          radius: 5,
+          fillColor: "#ffffff",
+          color: "#0a0a0a",
+          weight: 2,
+          fillOpacity: 1,
+        });
+        mk.bindPopup(`<b>Parada ${s.stop_id}</b><br>${escapeHtml(s.name)}<br><small>Cargando SAE...</small>`);
+        mk.on("click", async () => {
+          try {
+            const sae = await apiFetch(`/api/stops/${s.stop_id}/sae`);
+            const rows = (sae.arrivals || [])
+              .slice(0, 6)
+              .map((a) => `<div><b>L${escapeHtml(a.line)}</b> ${escapeHtml(a.destination)} — <b>${escapeHtml(a.raw_text)}</b></div>`)
+              .join("");
+            mk.setPopupContent(
+              `<b>Parada ${s.stop_id} · ${escapeHtml(s.name)}</b><br>${rows || "Sin estimaciones ahora"}`
+            );
+          } catch {}
+        });
+        mk.addTo(state.mapStopsLayer);
+      }
+      state.mapStopsLayer.addTo(state.map);
+    } catch {}
+  } else {
+    state.map.removeLayer(state.mapStopsLayer);
+  }
+});
+
+// ---------- Bootstrap ----------
+
+async function initAfterLogin() {
+  initPlanDefaults();
+  await initSmartGps();
+  await loadFavorites();
+}
+
+async function bootstrap() {
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
+  try {
+    const me = await apiFetch("/api/auth/me");
+    if (me.authenticated && me.user) {
+      showAppShell(me.user);
+      return;
+    }
+  } catch {}
+  showAuthGate();
+}
+
+bootstrap();

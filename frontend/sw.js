@@ -1,4 +1,4 @@
-const CACHE_NAME = "emt-valencia-pwa-v1";
+const CACHE_NAME = "transit-vlc-pwa-v3";
 const SHELL_ASSETS = [
   "/",
   "/manifest.json",
@@ -25,11 +25,10 @@ self.addEventListener("activate", (event) => {
 
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
-  // Always go network-first for live API endpoints
   if (url.pathname.startsWith("/api/")) {
     event.respondWith(
       fetch(event.request).catch(() =>
-        new Response(JSON.stringify({ error: "Sin conexión a internet" }), {
+        new Response(JSON.stringify({ detail: "Sin conexión" }), {
           status: 503,
           headers: { "Content-Type": "application/json" },
         })
@@ -38,7 +37,16 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
+  // Network-first for shell assets so updates propagate immediately to iPhone
   event.respondWith(
-    caches.match(event.request).then((cached) => cached || fetch(event.request))
+    fetch(event.request)
+      .then((res) => {
+        if (res.ok && event.request.method === "GET" && url.origin === self.location.origin) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((c) => c.put(event.request, copy));
+        }
+        return res;
+      })
+      .catch(() => caches.match(event.request))
   );
 });

@@ -13,10 +13,14 @@ Implements:
 
 import bisect
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 import math
 import time
 from typing import Dict, List, Optional, Tuple
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    ZoneInfo = None
 
 from backend.config import (
     DEFAULT_TRANSFER_PENALTY_MIN,
@@ -32,6 +36,15 @@ from backend.config import (
 from backend.preprocess import haversine_m
 from backend.providers.realtime import BusArrival, RealtimeTransitProvider, StopRealtimeResult
 from backend.providers.traffic import TrafficManager
+
+
+def now_valencia() -> datetime:
+    if ZoneInfo is not None:
+        try:
+            return datetime.now(ZoneInfo("Europe/Madrid")).replace(tzinfo=None)
+        except Exception:
+            pass
+    return datetime.now()
 
 
 def _day_type_for_dt(dt: datetime) -> str:
@@ -190,12 +203,21 @@ class EmtRouter:
         dest_lon: float,
         transfer_penalty_min: float = DEFAULT_TRANSFER_PENALTY_MIN,
         now_dt: Optional[datetime] = None,
+        departure_dt: Optional[datetime] = None,
     ) -> dict:
         t0 = time.perf_counter()
-        if now_dt is None:
-            now_dt = datetime.now()
-        day_type = _day_type_for_dt(now_dt)
-        now_sec = now_dt.hour * 3600 + now_dt.minute * 60 + now_dt.second
+        current_dt = now_dt.replace(tzinfo=None) if now_dt else now_valencia()
+        if departure_dt is not None:
+            dep_naive = departure_dt.replace(tzinfo=None)
+            delta_s = abs((dep_naive - current_dt).total_seconds())
+            use_realtime = delta_s <= 900  # within +-15 min uses live SAE
+            query_dt = current_dt if use_realtime else dep_naive
+        else:
+            use_realtime = True
+            query_dt = current_dt
+
+        day_type = _day_type_for_dt(query_dt)
+        now_sec = query_dt.hour * 3600 + query_dt.minute * 60 + query_dt.second
 
         direct_walk_m = haversine_m(origin_lat, origin_lon, dest_lat, dest_lon)
         direct_walk_min = round(_walk_time_min(direct_walk_m), 1)
@@ -385,8 +407,8 @@ class EmtRouter:
             if est_arr <= SAE_HORIZON_MIN and m2 not in sae_stop_priority:
                 sae_stop_priority.append(m2)
 
-        sae_stop_priority = sae_stop_priority[:MAX_SAE_STOPS_PER_QUERY]
-        sae_results = await self.realtime.get_stops_arrivals(sae_stop_priority)
+        sae_stop_priority = sae_stop_priority[:MAX_SAE_STOPS_PER_QUERY] if use_realtime else []
+        sae_results = await self.realtime.get_stops_arrivals(sae_stop_priority) if use_realtime else {}
 
         # 4. Score Direct Options (including Common Lines direct corridors!)
         scored_direct = []
@@ -800,9 +822,18 @@ class EmtRouter:
         sae_ok_count = sum(1 for r in sae_results.values() if r.ok)
         sae_cache_hits = sum(1 for r in sae_results.values() if r.from_cache)
 
+        for opt in selected:
+            arr_dt = query_dt + timedelta(minutes=float(opt["total_min"]))
+            opt["departure_time"] = query_dt.strftime("%H:%M")
+            opt["arrival_time"] = arr_dt.strftime("%H:%M")
+
         return {
             "options": selected,
             "meta": {
+                "mode": "realtime" if use_realtime else "scheduled",
+                "planned_date": query_dt.strftime("%Y-%m-%d"),
+                "planned_time": query_dt.strftime("%H:%M"),
+                "day_type": day_type,
                 "compute_ms": compute_ms,
                 "direct_walk_min": direct_walk_min,
                 "direct_walk_m": round(direct_walk_m),
@@ -811,6 +842,6 @@ class EmtRouter:
                 "sae_cache_hits": sae_cache_hits,
                 "traffic_updated_at": self.traffic.last_updated,
                 "traffic_summary": self.traffic.summary,
-                "timestamp": now_dt.isoformat(),
+                "timestamp": query_dt.isoformat(),
             },
         }
