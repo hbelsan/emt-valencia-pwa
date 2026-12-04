@@ -1,11 +1,11 @@
-"""FastAPI application for the EMT València Private Route Optimizer PWA.
+"""FastAPI application for the València Multimodal Route Optimizer PWA.
 
-Includes:
-- Anti-crawler / anti-LLM bot protection (robots.txt, X-Robots-Tag, UA filter)
-- Lightweight user registration & cookie-based persistent sessions
-- Per-user favorite places & favorite routes (SQLite + client mirror)
-- Bilingual València geocoder (Calle/Carrer equivalence + portal numbers)
-- Real-time SAE + Scheduled departure routing engine
+Open direct access (no login/password gate), keeping crawler/bot privacy headers.
+Unifies:
+- EMT València Bus (live SAE + municipal real-time traffic + bus lanes)
+- Metrovalencia FGV Metro & Tram (live Geoportal next departures + GTFS)
+- Bilingual Castellano/Valencià & exact Catastro portal geocoding
+- Live-updating Origin -> Destination favorites
 """
 
 from contextlib import asynccontextmanager
@@ -15,42 +15,27 @@ import pickle
 import re
 from typing import Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from backend.auth import (
-    auth_rate_limiter,
-    clear_session_cookie,
-    create_session_token,
-    get_current_user_optional,
-    hash_password,
-    is_blocked_bot,
-    require_user,
-    set_session_cookie,
-    verify_password,
-)
 from backend.config import (
     DEFAULT_TRANSFER_PENALTY_MIN,
     FRONTEND_DIR,
     GRAPH_PATH,
 )
 from backend.db import (
-    add_favorite_place,
-    add_favorite_route,
-    create_user,
-    delete_favorite_place,
-    delete_favorite_route,
-    get_user_by_username,
+    add_saved_route,
+    delete_saved_route,
     init_db,
-    list_favorite_places,
-    list_favorite_routes,
+    list_saved_routes,
 )
 from backend.geocode import search_valencia_places
 from backend.http_utils import create_async_client
 from backend.preprocess import build_network_graph
+from backend.providers.fgv_realtime import FgvGeoportalRealtimeProvider
 from backend.providers.realtime import EmtGeoportalSaeProvider
 from backend.providers.traffic import TrafficManager
 from backend.router import EmtRouter, now_valencia
@@ -60,20 +45,20 @@ logger = logging.getLogger("emt.api")
 
 state = {}
 
-
-# ---------- Pydantic Schemas ----------
-
-class AuthPayload(BaseModel):
-    username: str = Field(..., min_length=2, max_length=40)
-    password: str = Field(..., min_length=4, max_length=128)
-    display_name: Optional[str] = Field(None, max_length=60)
-
-
-class FavoritePlaceIn(BaseModel):
-    label: str = Field(..., min_length=1, max_length=60)
-    address: str = Field(..., min_length=1, max_length=160)
-    lat: float = Field(..., ge=39.25, le=39.65)
-    lon: float = Field(..., ge=-0.55, le=-0.20)
+BLOCKED_UA_SUBSTRINGS = (
+    "gptbot",
+    "chatgpt-user",
+    "oai-searchbot",
+    "claudebot",
+    "claude-web",
+    "anthropic-ai",
+    "perplexitybot",
+    "ccbot",
+    "google-extended",
+    "bytespider",
+    "amazonbot",
+    "meta-externalagent",
+)
 
 
 class FavoriteRouteIn(BaseModel):
@@ -87,34 +72,39 @@ class FavoriteRouteIn(BaseModel):
     default_time: Optional[str] = Field(None, max_length=10)
 
 
-# ---------- Lifespan ----------
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
-    if not GRAPH_PATH.exists():
-        logger.info("Network graph not found at %s — running preprocessing pipeline...", GRAPH_PATH)
+    graph = None
+    if GRAPH_PATH.exists():
+        try:
+            with open(GRAPH_PATH, "rb") as f:
+                loaded = pickle.load(f)
+            if loaded.get("version") == 2:
+                graph = loaded
+        except Exception as exc:
+            logger.warning("Could not load cached graph (%s), rebuilding...", exc)
+
+    if graph is None:
+        logger.info("Building multimodal EMT + Metrovalencia network graph...")
         graph = build_network_graph(force_download=False)
-    else:
-        logger.info("Loading preprocessed EMT network graph from %s ...", GRAPH_PATH)
-        with open(GRAPH_PATH, "rb") as f:
-            graph = pickle.load(f)
 
     traffic = TrafficManager(graph)
     traffic.start()
     realtime = EmtGeoportalSaeProvider()
-    router = EmtRouter(graph=graph, traffic=traffic, realtime=realtime)
+    fgv_realtime = FgvGeoportalRealtimeProvider()
+    router = EmtRouter(graph=graph, traffic=traffic, realtime=realtime, fgv_realtime=fgv_realtime)
     geocode_client = create_async_client(timeout=7.0)
 
     state["graph"] = graph
     state["traffic"] = traffic
     state["realtime"] = realtime
+    state["fgv_realtime"] = fgv_realtime
     state["router"] = router
     state["geocode_client"] = geocode_client
     logger.info(
-        "EMT València Router ready: %d stops, %d routes, %d patterns",
+        "València Multimodal Router ready: %d stops/stations, %d patterns",
         len(graph["stops"]),
-        len(graph["routes"]),
         len(graph["patterns"]),
     )
 
@@ -122,12 +112,13 @@ async def lifespan(app: FastAPI):
 
     await traffic.stop()
     await realtime.close()
+    await fgv_realtime.close()
     await geocode_client.aclose()
 
 
 app = FastAPI(
-    title="Transit VLC",
-    version="2.0.0",
+    title="VLC Transit",
+    version="3.0.0",
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
@@ -136,29 +127,22 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[],
+    allow_origins=["*"],
     allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["*"],
 )
 
 
-# ---------- Security, Privacy & Anti-Bot Middleware ----------
-
 @app.middleware("http")
-async def security_and_bot_middleware(request: Request, call_next):
+async def privacy_headers_middleware(request: Request, call_next):
     path = request.url.path
-    ua = request.headers.get("user-agent", "")
-
-    # Block known search crawlers, AI scrapers & automated bots from UI
+    ua = (request.headers.get("user-agent") or "").lower()
     if path != "/robots.txt" and not path.startswith("/api/health"):
-        if is_blocked_bot(ua):
+        if any(tok in ua for tok in BLOCKED_UA_SUBSTRINGS):
             return PlainTextResponse("Access denied.", status_code=403)
-
     response = await call_next(request)
     response.headers["X-Robots-Tag"] = "noindex, nofollow, noarchive, nosnippet, noai, noimageai"
     response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
-    response.headers["Referrer-Policy"] = "no-referrer"
     return response
 
 
@@ -168,124 +152,33 @@ async def robots_txt():
         "User-agent: *\n"
         "Disallow: /\n\n"
         "User-agent: GPTBot\nDisallow: /\n\n"
-        "User-agent: ChatGPT-User\nDisallow: /\n\n"
         "User-agent: ClaudeBot\nDisallow: /\n\n"
         "User-agent: Google-Extended\nDisallow: /\n\n"
-        "User-agent: CCBot\nDisallow: /\n\n"
-        "User-agent: PerplexityBot\nDisallow: /\n"
+        "User-agent: CCBot\nDisallow: /\n"
     )
 
 
-# ---------- Health ----------
-
 @app.get("/api/health")
 async def health():
-    return {"status": "ok"}
-
-
-# ---------- Authentication ----------
-
-def _client_ip(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for")
-    if fwd:
-        return fwd.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
-
-
-@app.post("/api/auth/register")
-async def register(payload: AuthPayload, request: Request, response: Response):
-    auth_rate_limiter.check(_client_ip(request))
-    username = re.sub(r"\s+", "", payload.username.strip().lower())
-    if not re.match(r"^[a-z0-9._-]{2,40}$", username):
-        raise HTTPException(
-            status_code=400,
-            detail="El usuario solo puede contener letras, números, puntos, guiones o guiones bajos.",
-        )
-
-    existing = get_user_by_username(username)
-    if existing:
-        raise HTTPException(status_code=409, detail="Ese nombre de usuario ya existe. Inicia sesión.")
-
-    display = (payload.display_name or payload.username).strip()
-    user = create_user(username=username, display_name=display, password_hash=hash_password(payload.password))
-    token = create_session_token(user["id"], user["username"], user["display_name"])
-    set_session_cookie(response, request, token)
-    return {"user": user}
-
-
-@app.post("/api/auth/login")
-async def login(payload: AuthPayload, request: Request, response: Response):
-    auth_rate_limiter.check(_client_ip(request))
-    username = payload.username.strip().lower()
-    user = get_user_by_username(username)
-    if not user or not verify_password(payload.password, user["password_hash"]):
-        raise HTTPException(status_code=401, detail="Usuario o contraseña incorrectos.")
-
-    token = create_session_token(user["id"], user["username"], user["display_name"])
-    set_session_cookie(response, request, token)
+    graph = state["graph"]
     return {
-        "user": {
-            "id": user["id"],
-            "username": user["username"],
-            "display_name": user["display_name"],
-        }
+        "status": "ok",
+        "stops": len(graph["stops"]),
+        "patterns": len(graph["patterns"]),
+        "modes": ["bus", "metro", "tram"],
     }
 
 
-@app.post("/api/auth/logout")
-async def logout(response: Response):
-    clear_session_cookie(response)
-    return {"ok": True}
+# ---------- Favorites (Origin -> Destination pairs) ----------
 
-
-@app.get("/api/auth/me")
-async def auth_me(request: Request):
-    user = get_current_user_optional(request)
-    if not user:
-        return {"authenticated": False, "user": None}
-    return {
-        "authenticated": True,
-        "user": {
-            "id": user["id"],
-            "username": user["username"],
-            "display_name": user["display_name"],
-        },
-    }
-
-
-# ---------- Favorites (Per-User) ----------
-
-@app.get("/api/favorites")
-async def get_favorites(user: dict = Depends(require_user)):
-    if user.get("ephemeral"):
-        return {"places": [], "routes": []}
-    return {
-        "places": list_favorite_places(user["id"]),
-        "routes": list_favorite_routes(user["id"]),
-    }
-
-
-@app.post("/api/favorites/places")
-async def create_favorite_place(payload: FavoritePlaceIn, user: dict = Depends(require_user)):
-    if user.get("ephemeral"):
-        return {"place": {"id": int(datetime.now().timestamp() * 1000), **payload.model_dump()}}
-    place = add_favorite_place(user["id"], payload.label, payload.address, payload.lat, payload.lon)
-    return {"place": place}
-
-
-@app.delete("/api/favorites/places/{place_id}")
-async def remove_favorite_place(place_id: int, user: dict = Depends(require_user)):
-    if not user.get("ephemeral"):
-        delete_favorite_place(user["id"], place_id)
-    return {"ok": True}
+@app.get("/api/favorites/routes")
+async def get_favorite_routes():
+    return {"routes": list_saved_routes()}
 
 
 @app.post("/api/favorites/routes")
-async def create_favorite_route(payload: FavoriteRouteIn, user: dict = Depends(require_user)):
-    if user.get("ephemeral"):
-        return {"route": {"id": int(datetime.now().timestamp() * 1000), **payload.model_dump()}}
-    route = add_favorite_route(
-        user["id"],
+async def create_favorite_route(payload: FavoriteRouteIn):
+    route = add_saved_route(
         payload.name,
         payload.origin_name,
         payload.origin_lat,
@@ -299,21 +192,19 @@ async def create_favorite_route(payload: FavoriteRouteIn, user: dict = Depends(r
 
 
 @app.delete("/api/favorites/routes/{route_id}")
-async def remove_favorite_route(route_id: int, user: dict = Depends(require_user)):
-    if not user.get("ephemeral"):
-        delete_favorite_route(user["id"], route_id)
+async def remove_favorite_route(route_id: int):
+    delete_saved_route(route_id)
     return {"ok": True}
 
 
-# ---------- Transit & Geocoding API (Protected) ----------
+# ---------- Multimodal Transit & Geocoding API ----------
 
 @app.get("/api/stops/nearby")
 async def nearby_stops(
     lat: float = Query(..., ge=39.2, le=39.7),
     lon: float = Query(..., ge=-0.6, le=-0.1),
-    radius_m: float = Query(500.0, ge=100.0, le=1500.0),
-    limit: int = Query(15, ge=1, le=40),
-    _user: dict = Depends(require_user),
+    radius_m: float = Query(600.0, ge=100.0, le=1500.0),
+    limit: int = Query(20, ge=1, le=40),
 ):
     router: EmtRouter = state["router"]
     found = router.find_nearby_stops(lat, lon, radius_m, radius_m, limit=limit)
@@ -323,6 +214,8 @@ async def nearby_stops(
             {
                 "stop_id": sid,
                 "name": stops[sid]["name"],
+                "agency": stops[sid].get("agency", "EMT"),
+                "mode": stops[sid].get("mode", "bus"),
                 "lat": stops[sid]["lat"],
                 "lon": stops[sid]["lon"],
                 "lines": stops[sid].get("lines", []),
@@ -335,14 +228,22 @@ async def nearby_stops(
 
 
 @app.get("/api/stops/{stop_id}/sae")
-async def stop_sae(stop_id: str, _user: dict = Depends(require_user)):
-    if stop_id not in state["graph"]["stops"]:
-        raise HTTPException(status_code=404, detail="Parada no encontrada")
-    realtime: EmtGeoportalSaeProvider = state["realtime"]
-    res = await realtime.get_stop_arrivals(stop_id)
+async def stop_live_arrivals(stop_id: str):
+    stops = state["graph"]["stops"]
+    if stop_id not in stops:
+        raise HTTPException(status_code=404, detail="Parada o estación no encontrada")
+    s_obj = stops[stop_id]
+    if s_obj.get("agency") == "FGV":
+        fgv: FgvGeoportalRealtimeProvider = state["fgv_realtime"]
+        res = await fgv.get_station_departures(s_obj["fgv_code"], now_valencia())
+    else:
+        realtime: EmtGeoportalSaeProvider = state["realtime"]
+        res = await realtime.get_stop_arrivals(stop_id)
     return {
         "stop_id": stop_id,
-        "stop_name": state["graph"]["stops"][stop_id]["name"],
+        "stop_name": s_obj["name"],
+        "agency": s_obj.get("agency", "EMT"),
+        "mode": s_obj.get("mode", "bus"),
         "ok": res.ok,
         "from_cache": res.from_cache,
         "error": res.error,
@@ -360,7 +261,7 @@ async def stop_sae(stop_id: str, _user: dict = Depends(require_user)):
 
 
 @app.get("/api/traffic")
-async def get_traffic(_user: dict = Depends(require_user)):
+async def get_traffic():
     traffic: TrafficManager = state["traffic"]
     if not traffic.latest_geojson:
         await traffic.refresh_once()
@@ -377,7 +278,6 @@ async def get_traffic(_user: dict = Depends(require_user)):
 async def geocode(
     q: str = Query(..., min_length=2, max_length=120),
     portal: Optional[str] = Query(None, max_length=12),
-    _user: dict = Depends(require_user),
 ):
     results = await search_valencia_places(
         client=state["geocode_client"],
@@ -416,7 +316,6 @@ async def compute_route(
     transfer_penalty: Optional[float] = Query(DEFAULT_TRANSFER_PENALTY_MIN, ge=0.0, le=15.0),
     departure_time: Optional[str] = Query(None, max_length=5),
     departure_date: Optional[str] = Query(None, max_length=10),
-    _user: dict = Depends(require_user),
 ):
     dep_dt = _parse_departure(departure_time, departure_date)
     router: EmtRouter = state["router"]

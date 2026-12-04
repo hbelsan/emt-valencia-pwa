@@ -186,25 +186,46 @@ async def search_valencia_places(
 
     results: List[dict] = []
 
-    # 1. Local EMT stop matches (instant, accent-insensitive)
+    # 1. Local EMT & Metrovalencia (FGV) stop/station matches (instant, accent-insensitive)
     if not num:
+        fgv_hits = 0
+        emt_hits = 0
         for sid, s in stops.items():
             sname_norm = _strip_accents(s["name"]).lower()
-            if q_norm == sid or (len(core_norm) >= 2 and core_norm in sname_norm):
-                results.append(
-                    {
-                        "label": f"Parada {sid} · {s['name']}",
-                        "sublabel": f"EMT · Líneas {', '.join(s.get('lines', [])[:6])}",
-                        "street": s["name"],
-                        "portal": None,
-                        "exact_portal": False,
-                        "lat": s["lat"],
-                        "lon": s["lon"],
-                        "kind": "stop",
-                        "score": 90 if q_norm == sid else 68,
-                    }
-                )
-                if len(results) >= 3:
+            is_fgv = s.get("agency") == "FGV"
+            if q_norm == sid.lower() or q_norm == s.get("code", "").lower() or (len(core_norm) >= 2 and core_norm in sname_norm):
+                if is_fgv and fgv_hits < 3:
+                    mode_lbl = "Tranvía" if s.get("mode") == "tram" else ("Metro / Tranvía" if s.get("mode") == "metro_tram" else "Metro")
+                    results.append(
+                        {
+                            "label": f"{mode_lbl} · {s['name']}",
+                            "sublabel": f"Metrovalencia · Líneas {', '.join(s.get('lines', [])[:6])}",
+                            "street": s["name"],
+                            "portal": None,
+                            "exact_portal": False,
+                            "lat": s["lat"],
+                            "lon": s["lon"],
+                            "kind": "metro",
+                            "score": 110 if core_norm == sname_norm else 85,
+                        }
+                    )
+                    fgv_hits += 1
+                elif not is_fgv and emt_hits < 2:
+                    results.append(
+                        {
+                            "label": f"Parada {sid} · {s['name']}",
+                            "sublabel": f"EMT Bus · Líneas {', '.join(s.get('lines', [])[:6])}",
+                            "street": s["name"],
+                            "portal": None,
+                            "exact_portal": False,
+                            "lat": s["lat"],
+                            "lon": s["lon"],
+                            "kind": "stop",
+                            "score": 95 if q_norm == sid else 68,
+                        }
+                    )
+                    emt_hits += 1
+                if fgv_hits >= 3 and emt_hits >= 2:
                     break
 
     # Build bilingual Nominatim queries so "Calle Escolano 19" and "Carrer d'Escolano 19" return identical results

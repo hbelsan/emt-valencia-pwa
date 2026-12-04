@@ -1,11 +1,11 @@
 {
-  "name": "Transit VLC",
-  "short_name": "Transit",
-  "description": "Rutas urbanas privadas en tiempo real.",
+  "name": "VLC Transit · Bus, Metro y Tranvía",
+  "short_name": "VLC Transit",
+  "description": "Optimizador multimodal EMT València y Metrovalencia en tiempo real.",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#ffffff",
-  "theme_color": "#0a0a0a",
+  "theme_color": "#dc2626",
   "orientation": "portrait-primary",
   "icons": [
     {

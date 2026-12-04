@@ -1,20 +1,20 @@
-"""Time-Dependent & Hyperroute (Common Lines) Routing Engine for EMT València.
+"""Multimodal Time-Dependent & Hyperroute (Common Lines) Routing Engine for València.
 
-Implements:
-- Spatial pruning of the 1,149-stop network to walkable origin/destination stops
-  and key transfer hubs, capping live SAE queries to <= 12 stops per search.
-- Traffic-adjusted segment travel times (with official bus-lane attenuation).
-- Common Lines (Hyperroute) bundling on both first legs and transfer legs.
-- Real-time SAE wait integration with automatic GTFS schedule fallback and
-  frequency-based expected wait E[W] = 1 / (2 * sum(lambda_i)) for transfers
-  beyond the SAE horizon.
-- Comparative result selection: Fastest (Hyperroute/Combined), Direct, and Alternative.
+Unifies:
+- EMT València Bus (live SAE + municipal real-time traffic + official bus lanes)
+- Metrovalencia FGV Metro (L1-L3, L5, L7, L9) & Tram (L4, L6, L8, L10)
+  (live Geoportal next departures + GTFS timetables + traffic-immune rail corridors)
+
+Handles realistic boarding/access overhead (underground metro turnstiles,
+platform-to-platform transfers, walking links between EMT stops and Metro/Tram
+stations), Common Lines hyperroute bundling across all modes, and scheduled
+future departures.
 """
 
+import asyncio
 import bisect
 from collections import defaultdict
 from datetime import datetime, timedelta
-import math
 import time
 from typing import Dict, List, Optional, Tuple
 try:
@@ -26,14 +26,19 @@ from backend.config import (
     DEFAULT_TRANSFER_PENALTY_MIN,
     MAX_DEST_WALK_FALLBACK_M,
     MAX_DEST_WALK_M,
+    MAX_FGV_STATIONS_PER_QUERY,
     MAX_ORIGIN_WALK_FALLBACK_M,
     MAX_ORIGIN_WALK_M,
     MAX_SAE_STOPS_PER_QUERY,
+    METRO_ACCESS_MIN,
+    METRO_PLATFORM_TRANSFER_MIN,
     MIN_TRANSFER_BUFFER_MIN,
     SAE_HORIZON_MIN,
+    TRAM_ACCESS_MIN,
     WALK_SPEED_MPS,
 )
 from backend.preprocess import haversine_m
+from backend.providers.fgv_realtime import FgvGeoportalRealtimeProvider
 from backend.providers.realtime import BusArrival, RealtimeTransitProvider, StopRealtimeResult
 from backend.providers.traffic import TrafficManager
 
@@ -57,8 +62,23 @@ def _day_type_for_dt(dt: datetime) -> str:
 
 
 def _walk_time_min(dist_m: float) -> float:
-    # 1.25x street detour factor over straight-line haversine distance
     return (dist_m * 1.25) / (WALK_SPEED_MPS * 60.0)
+
+
+def _access_overhead_min(mode: str) -> float:
+    if mode == "metro":
+        return METRO_ACCESS_MIN
+    if mode == "tram":
+        return TRAM_ACCESS_MIN
+    return 0.0
+
+
+def _display_line_code(mode: str, line: str) -> str:
+    if mode == "metro":
+        return f"M{line}"
+    if mode == "tram":
+        return f"T{line}"
+    return line
 
 
 def _gtfs_next_wait_and_freq(
@@ -70,7 +90,6 @@ def _gtfs_next_wait_and_freq(
     """Return (next_wait_min, freq_buses_per_min) at `stop_pos` for a pattern."""
     deps = pattern["departures"].get(day_type)
     if not deps:
-        # Fallback to weekday if weekend list is empty
         deps = pattern["departures"].get("weekday", [])
     if not deps:
         return None, 0.0
@@ -82,10 +101,9 @@ def _gtfs_next_wait_and_freq(
     next_wait_min = None
     if idx < len(deps):
         wait_s = (deps[idx] + offset_s) - now_sec
-        if 0 <= wait_s <= 5400:  # up to 90 min
+        if 0 <= wait_s <= 5400:
             next_wait_min = round(wait_s / 60.0, 1)
 
-    # Frequency lambda (buses/min) in window [target - 30m, target + 60m]
     lo = bisect.bisect_left(deps, target_start_s - 1800)
     hi = bisect.bisect_right(deps, target_start_s + 3600)
     count = max(0, hi - lo)
@@ -93,19 +111,28 @@ def _gtfs_next_wait_and_freq(
     return next_wait_min, freq_per_min
 
 
-def _match_sae_wait(
-    sae_res: Optional[StopRealtimeResult],
+def _match_live_wait(
+    rt_res: Optional[StopRealtimeResult],
     line_short_name: str,
     min_arrival_min: float,
+    headsign_hint: Optional[str] = None,
 ) -> Optional[BusArrival]:
-    """Find earliest live SAE arrival for `line_short_name` at or after `min_arrival_min`."""
-    if not sae_res or not sae_res.arrivals:
+    """Find earliest live arrival for `line_short_name` at or after `min_arrival_min`."""
+    if not rt_res or not rt_res.arrivals:
         return None
     target = line_short_name.strip().upper()
-    for arr in sae_res.arrivals:
-        if arr.line == target and arr.wait_min >= min_arrival_min:
-            return arr
-    return None
+    hint_low = (headsign_hint or "").strip().lower()
+
+    # Prefer matching destination direction when available (important for bidirectional FGV stations!)
+    line_matches = [a for a in rt_res.arrivals if a.line == target and a.wait_min >= min_arrival_min]
+    if not line_matches:
+        return None
+    if hint_low:
+        for arr in line_matches:
+            dest_low = (arr.destination or "").lower()
+            if dest_low and (dest_low in hint_low or hint_low in dest_low):
+                return arr
+    return line_matches[0]
 
 
 class EmtRouter:
@@ -114,10 +141,12 @@ class EmtRouter:
         graph: dict,
         traffic: TrafficManager,
         realtime: RealtimeTransitProvider,
+        fgv_realtime: Optional[FgvGeoportalRealtimeProvider] = None,
     ) -> None:
         self.graph = graph
         self.traffic = traffic
         self.realtime = realtime
+        self.fgv_realtime = fgv_realtime
         self.stops = graph["stops"]
         self.patterns = graph["patterns"]
         self.segments = graph["segments"]
@@ -131,21 +160,36 @@ class EmtRouter:
         max_dist_m: float,
         fallback_dist_m: float,
         limit: int = 12,
+        include_fgv_bonus: bool = True,
     ) -> List[Tuple[str, float, float]]:
-        """Return [(stop_id, straight_dist_m, walk_min)] sorted by distance."""
-        cands = []
+        """Return [(stop_id, straight_dist_m, walk_min)] balancing EMT stops & FGV stations."""
+        emt_cands = []
+        fgv_cands = []
+        fgv_radius = max(max_dist_m, 850.0) if include_fgv_bonus else max_dist_m
+
         for sid, s in self.stops.items():
-            # Fast bounding-box pre-filter (~0.012 deg ~ 1.3 km)
-            if abs(s["lat"] - lat) > 0.015 or abs(s["lon"] - lon) > 0.018:
+            if abs(s["lat"] - lat) > 0.016 or abs(s["lon"] - lon) > 0.020:
                 continue
             d = haversine_m(lat, lon, s["lat"], s["lon"])
-            if d <= fallback_dist_m:
-                cands.append((sid, d, round(_walk_time_min(d), 1)))
-        cands.sort(key=lambda x: x[1])
-        within = [c for c in cands if c[1] <= max_dist_m]
-        if within:
-            return within[:limit]
-        return cands[:limit]
+            if s.get("agency") == "FGV":
+                if d <= max(fgv_radius, fallback_dist_m):
+                    fgv_cands.append((sid, d, round(_walk_time_min(d), 1)))
+            else:
+                if d <= fallback_dist_m:
+                    emt_cands.append((sid, d, round(_walk_time_min(d), 1)))
+
+        emt_cands.sort(key=lambda x: x[1])
+        fgv_cands.sort(key=lambda x: x[1])
+
+        emt_within = [c for c in emt_cands if c[1] <= max_dist_m] or emt_cands[:6]
+        fgv_within = [c for c in fgv_cands if c[1] <= fgv_radius] or fgv_cands[:2]
+
+        # Reserve slots for up to 3 nearby Metro/Tram stations alongside EMT bus stops
+        picked_fgv = fgv_within[:3]
+        picked_emt = emt_within[: max(1, limit - len(picked_fgv))]
+        combined = picked_emt + picked_fgv
+        combined.sort(key=lambda x: x[1])
+        return combined
 
     def _compute_ride_metrics(
         self,
@@ -153,28 +197,32 @@ class EmtRouter:
         pos_start: int,
         pos_end: int,
     ) -> Tuple[float, float, List[dict], bool]:
-        """Return (adjusted_min, base_min, alerts, has_bus_lane)."""
+        """Return (adjusted_min, base_min, alerts, has_dedicated_corridor)."""
         base_s = 0.0
         adj_s = 0.0
         alerts_by_street = {}
         bus_lane_segs = 0
         total_segs = pos_end - pos_start
+        is_rail = pattern.get("agency") == "FGV"
 
         for i in range(pos_start, pos_end):
             seg_key = pattern["segment_ids"][i]
             bt = float(pattern["base_seg_times_s"][i])
-            alpha, alert = self.traffic.get_segment_factor(seg_key)
             base_s += bt
-            adj_s += bt * alpha
-            seg = self.segments.get(seg_key)
-            if seg and seg.get("bus_lane_type", "none") != "none":
-                bus_lane_segs += 1
-            if alert:
-                st = alert["street"]
-                if st not in alerts_by_street or alert["multiplier"] > alerts_by_street[st]["multiplier"]:
-                    alerts_by_street[st] = alert
+            if is_rail:
+                adj_s += bt
+            else:
+                alpha, alert = self.traffic.get_segment_factor(seg_key)
+                adj_s += bt * alpha
+                seg = self.segments.get(seg_key)
+                if seg and seg.get("bus_lane_type", "none") != "none":
+                    bus_lane_segs += 1
+                if alert:
+                    st = alert["street"]
+                    if st not in alerts_by_street or alert["multiplier"] > alerts_by_street[st]["multiplier"]:
+                        alerts_by_street[st] = alert
 
-        has_bus_lane = total_segs > 0 and (bus_lane_segs / total_segs) >= 0.25
+        has_bus_lane = is_rail or (total_segs > 0 and (bus_lane_segs / total_segs) >= 0.25)
         return (
             round(adj_s / 60.0, 1),
             round(base_s / 60.0, 1),
@@ -210,7 +258,7 @@ class EmtRouter:
         if departure_dt is not None:
             dep_naive = departure_dt.replace(tzinfo=None)
             delta_s = abs((dep_naive - current_dt).total_seconds())
-            use_realtime = delta_s <= 900  # within +-15 min uses live SAE
+            use_realtime = delta_s <= 900
             query_dt = current_dt if use_realtime else dep_naive
         else:
             use_realtime = True
@@ -222,21 +270,22 @@ class EmtRouter:
         direct_walk_m = haversine_m(origin_lat, origin_lon, dest_lat, dest_lon)
         direct_walk_min = round(_walk_time_min(direct_walk_m), 1)
 
-        # 1. Spatial Pruning: find walkable origin & destination stops
+        # 1. Multimodal Spatial Pruning (EMT Bus stops + FGV Metro/Tram stations)
         origin_stops = self.find_nearby_stops(
-            origin_lat, origin_lon, MAX_ORIGIN_WALK_M, MAX_ORIGIN_WALK_FALLBACK_M, limit=10
+            origin_lat, origin_lon, MAX_ORIGIN_WALK_M, MAX_ORIGIN_WALK_FALLBACK_M, limit=12
         )
         dest_stops = self.find_nearby_stops(
-            dest_lat, dest_lon, MAX_DEST_WALK_M, MAX_DEST_WALK_FALLBACK_M, limit=12
+            dest_lat, dest_lon, MAX_DEST_WALK_M, MAX_DEST_WALK_FALLBACK_M, limit=14
         )
 
         if not origin_stops or not dest_stops:
             return {
                 "options": [],
                 "meta": {
+                    "mode": "realtime" if use_realtime else "scheduled",
                     "compute_ms": round((time.perf_counter() - t0) * 1000, 1),
                     "direct_walk_min": direct_walk_min,
-                    "error": "No se encontraron paradas de EMT cercanas al origen o destino.",
+                    "error": "No se encontraron paradas de EMT o Metrovalencia cercanas.",
                 },
             }
 
@@ -244,35 +293,39 @@ class EmtRouter:
         dest_map = {sid: (d, w) for sid, d, w in dest_stops}
         dest_stop_set = set(dest_map.keys())
 
-        # 2. Fast in-memory topology scan (Direct + 1-Transfer candidates)
-        # 2a. Direct rides: group by (origin_stop, dest_stop, line_short_name) keeping fastest pattern
-        direct_best: Dict[Tuple[str, str, str], dict] = {}
-        # 2b. First-leg reachability: origin_stop -> mid_stop -> best pattern per line
+        # 2. Fast in-memory multimodal topology scan (Direct + 1-Transfer)
+        direct_best: Dict[Tuple[str, str, str, str], dict] = {}
         first_legs_by_mid: Dict[str, List[dict]] = defaultdict(list)
 
         for o_sid, (_, o_walk_min) in origin_map.items():
-            seen_mid_line: Dict[Tuple[str, str], dict] = {}
+            seen_mid_line: Dict[Tuple[str, str, str], dict] = {}
             for pidx, pos_o in self.stop_to_patterns.get(o_sid, []):
                 pat = self.patterns[pidx]
                 line = pat["route_short_name"]
+                mode = pat.get("mode", "bus")
+                agency = pat.get("agency", "EMT")
+                access_min = _access_overhead_min(mode)
                 stop_ids = pat["stop_ids"]
-                # Check downstream stops
+
                 for pos_k in range(pos_o + 1, len(stop_ids)):
                     k_sid = stop_ids[pos_k]
-                    # Direct destination hit
                     if k_sid in dest_stop_set:
                         adj_min, base_min, alerts, has_bl = self._compute_ride_metrics(pat, pos_o, pos_k)
-                        key = (o_sid, k_sid, line)
+                        key = (o_sid, k_sid, mode, line)
                         if key not in direct_best or adj_min < direct_best[key]["ride_min"]:
                             direct_best[key] = {
                                 "o_sid": o_sid,
                                 "d_sid": k_sid,
                                 "o_walk_min": o_walk_min,
+                                "o_access_min": access_min,
                                 "d_walk_min": dest_map[k_sid][1],
                                 "pattern_id": pidx,
                                 "pos_o": pos_o,
                                 "pos_d": pos_k,
                                 "line": line,
+                                "display_line": _display_line_code(mode, line),
+                                "mode": mode,
+                                "agency": agency,
                                 "color": pat["route_color"],
                                 "headsign": pat["headsign"],
                                 "ride_min": adj_min,
@@ -280,32 +333,40 @@ class EmtRouter:
                                 "alerts": alerts,
                                 "has_bus_lane": has_bl,
                             }
-                    # Intermediate transfer hub candidate (only stops served by >= 2 lines or with walk transfers)
+
                     if self.stops[k_sid]["hub_score"] >= 2 or k_sid in self.transfers:
                         approx_ride_min = (pat["cum_times_s"][pos_k] - pat["cum_times_s"][pos_o]) / 60.0
                         if approx_ride_min > 45.0:
                             continue
-                        ml_key = (k_sid, line)
+                        ml_key = (k_sid, mode, line)
                         if ml_key not in seen_mid_line or approx_ride_min < seen_mid_line[ml_key]["approx_min"]:
                             seen_mid_line[ml_key] = {
                                 "o_sid": o_sid,
                                 "m_sid": k_sid,
                                 "o_walk_min": o_walk_min,
+                                "o_access_min": access_min,
                                 "pattern_id": pidx,
                                 "pos_o": pos_o,
                                 "pos_m": pos_k,
                                 "line": line,
+                                "display_line": _display_line_code(mode, line),
+                                "mode": mode,
+                                "agency": agency,
+                                "color": pat["route_color"],
+                                "headsign": pat["headsign"],
                                 "approx_min": approx_ride_min,
                             }
             for item in seen_mid_line.values():
                 first_legs_by_mid[item["m_sid"]].append(item)
 
-        # 2c. Second-leg reachability from destination stops backwards
-        second_legs_by_board: Dict[str, Dict[str, dict]] = defaultdict(dict)  # m2_sid -> {line: best_leg}
+        # 2c. Second-leg reachability backwards from destination stops
+        second_legs_by_board: Dict[str, Dict[Tuple[str, str], dict]] = defaultdict(dict)
         for d_sid, (_, d_walk_min) in dest_map.items():
             for pidx, pos_d in self.stop_to_patterns.get(d_sid, []):
                 pat = self.patterns[pidx]
                 line = pat["route_short_name"]
+                mode = pat.get("mode", "bus")
+                agency = pat.get("agency", "EMT")
                 stop_ids = pat["stop_ids"]
                 for pos_m2 in range(0, pos_d):
                     m2_sid = stop_ids[pos_m2]
@@ -315,9 +376,10 @@ class EmtRouter:
                     if approx_ride_min > 45.0:
                         continue
                     score = approx_ride_min + d_walk_min
-                    prev = second_legs_by_board[m2_sid].get(line)
+                    ml2_key = (mode, line)
+                    prev = second_legs_by_board[m2_sid].get(ml2_key)
                     if prev is None or score < prev["score"]:
-                        second_legs_by_board[m2_sid][line] = {
+                        second_legs_by_board[m2_sid][ml2_key] = {
                             "m2_sid": m2_sid,
                             "d_sid": d_sid,
                             "d_walk_min": d_walk_min,
@@ -325,121 +387,163 @@ class EmtRouter:
                             "pos_m2": pos_m2,
                             "pos_d": pos_d,
                             "line": line,
+                            "display_line": _display_line_code(mode, line),
+                            "mode": mode,
+                            "agency": agency,
                             "color": pat["route_color"],
                             "headsign": pat["headsign"],
                             "approx_min": approx_ride_min,
                             "score": score,
                         }
 
-        # 2d. Match 1-transfer pairs (m_sid -> m2_sid via same stop or walk <= 250m)
-        # Group into Hyperroute pairs keyed by (o_sid, m_sid, m2_sid)
+        # 2d. Match 1-transfer pairs (including Bus<->Metro, Bus<->Tram, Metro<->Tram, Metro<->Metro)
         transfer_candidates = []
         for m_sid, leg1_list in first_legs_by_mid.items():
-            # Possible transfer board stops: same stop (0m) + nearby stops (<=250m)
             m2_options = [(m_sid, 0.0, 0.0)]
             for nb_sid, wm, wmin in self.transfers.get(m_sid, []):
                 if nb_sid in second_legs_by_board:
                     m2_options.append((nb_sid, wm, wmin))
 
-            # Group leg1_list by origin stop o_sid (to form Common Lines bundles from o_sid -> m_sid!)
-            leg1_by_o: Dict[str, List[dict]] = defaultdict(list)
+            # Group leg1 by (o_sid, mode) so Common Lines bundles keep same-mode corridors clean
+            leg1_by_o: Dict[Tuple[str, str], List[dict]] = defaultdict(list)
             for l1 in leg1_list:
-                leg1_by_o[l1["o_sid"]].append(l1)
+                leg1_by_o[(l1["o_sid"], l1["mode"])].append(l1)
 
             for m2_sid, tw_m, tw_min in m2_options:
                 leg2_map = second_legs_by_board.get(m2_sid)
                 if not leg2_map:
                     continue
-                # Useful lines for leg2: within 4 min of the fastest leg2 from m2_sid
-                leg2_sorted = sorted(leg2_map.values(), key=lambda x: x["score"])
-                best_l2_score = leg2_sorted[0]["score"]
-                useful_leg2 = [x for x in leg2_sorted if x["score"] <= best_l2_score + 4.0][:5]
-                leg2_lines_set = {x["line"] for x in useful_leg2}
 
-                for o_sid, o_legs1 in leg1_by_o.items():
-                    # Exclude leg1 lines that already serve leg2 (that would be a redundant transfer)
-                    o_legs1_sorted = sorted(o_legs1, key=lambda x: x["approx_min"])
-                    best_l1_min = o_legs1_sorted[0]["approx_min"]
-                    # Common Lines bundle on leg 1: lines within 3.5 min of fastest from o_sid -> m_sid
-                    useful_leg1 = [x for x in o_legs1_sorted if x["approx_min"] <= best_l1_min + 3.5][:5]
-                    leg1_lines_set = {x["line"] for x in useful_leg1}
-                    if leg1_lines_set.issubset(leg2_lines_set):
-                        continue
+                # Group leg2 by mode so Tram/Metro/Bus corridors bundle cleanly
+                leg2_by_mode: Dict[str, List[dict]] = defaultdict(list)
+                for l2 in leg2_map.values():
+                    leg2_by_mode[l2["mode"]].append(l2)
 
-                    est_total = (
-                        origin_map[o_sid][1]
-                        + best_l1_min
-                        + tw_min
-                        + best_l2_score
-                        + transfer_penalty_min
-                    )
-                    transfer_candidates.append(
-                        {
-                            "o_sid": o_sid,
-                            "m_sid": m_sid,
-                            "m2_sid": m2_sid,
-                            "transfer_walk_m": tw_m,
-                            "transfer_walk_min": tw_min,
-                            "leg1_options": useful_leg1,
-                            "leg2_options": useful_leg2,
-                            "est_total": est_total,
-                        }
-                    )
+                for mode2, l2_items in leg2_by_mode.items():
+                    l2_sorted = sorted(l2_items, key=lambda x: x["score"])
+                    best_l2_score = l2_sorted[0]["score"]
+                    useful_leg2 = [x for x in l2_sorted if x["score"] <= best_l2_score + 4.0][:5]
+                    leg2_keys_set = {(x["mode"], x["line"]) for x in useful_leg2}
+
+                    for (o_sid, mode1), o_legs1 in leg1_by_o.items():
+                        o_legs1_sorted = sorted(o_legs1, key=lambda x: x["approx_min"])
+                        best_l1_min = o_legs1_sorted[0]["approx_min"]
+                        useful_leg1 = [x for x in o_legs1_sorted if x["approx_min"] <= best_l1_min + 3.5][:5]
+                        leg1_keys_set = {(x["mode"], x["line"]) for x in useful_leg1}
+                        if leg1_keys_set.issubset(leg2_keys_set):
+                            continue
+
+                        # Realistic transfer overhead:
+                        # - Same FGV station platform change (e.g. Metro->Tram at Benimaclet or Metro->Metro)
+                        # - Entering underground metro from bus/street adds METRO_ACCESS_MIN
+                        extra_xfer = 0.0
+                        if m_sid == m2_sid and (mode1 in ("metro", "tram") or mode2 in ("metro", "tram")):
+                            extra_xfer = METRO_PLATFORM_TRANSFER_MIN
+                        elif m_sid != m2_sid and mode2 == "metro":
+                            extra_xfer = METRO_ACCESS_MIN
+                        elif m_sid != m2_sid and mode2 == "tram":
+                            extra_xfer = TRAM_ACCESS_MIN
+
+                        est_total = (
+                            origin_map[o_sid][1]
+                            + _access_overhead_min(mode1)
+                            + best_l1_min
+                            + tw_min
+                            + extra_xfer
+                            + best_l2_score
+                            + transfer_penalty_min
+                        )
+                        transfer_candidates.append(
+                            {
+                                "o_sid": o_sid,
+                                "m_sid": m_sid,
+                                "m2_sid": m2_sid,
+                                "transfer_walk_m": tw_m,
+                                "transfer_walk_min": round(tw_min + extra_xfer, 1),
+                                "leg1_options": useful_leg1,
+                                "leg2_options": useful_leg2,
+                                "est_total": est_total,
+                                "is_multimodal": mode1 != mode2 or mode1 != "bus",
+                            }
+                        )
 
         transfer_candidates.sort(key=lambda x: x["est_total"])
-        top_transfers = transfer_candidates[:40]
+        # Keep top 35 overall + top 20 multimodal/rail candidates so rail options are never pruned out
+        top_overall = transfer_candidates[:35]
+        top_rail = [c for c in transfer_candidates[35:] if c["is_multimodal"]][:20]
+        top_transfers = top_overall + top_rail
 
-        # 3. Select <= MAX_SAE_STOPS_PER_QUERY stops for live SAE fetching
-        sae_stop_priority: List[str] = []
-        # Priority 1: Origin stops actually used by direct or top transfer candidates (up to 8)
-        used_origin_stops = []
-        for sid, _, _ in origin_stops:
-            if any(d["o_sid"] == sid for d in direct_best.values()) or any(t["o_sid"] == sid for t in top_transfers):
-                used_origin_stops.append(sid)
-        sae_stop_priority.extend(used_origin_stops[:8])
+        # 3. Fetch Live Real-Time Data (EMT SAE + FGV Metrovalencia Salidas) in parallel
+        sae_stops: List[str] = []
+        fgv_codes: List[str] = []
 
-        # Priority 2: Top transfer boarding stops m2 whose expected arrival is within SAE horizon
-        for tc in top_transfers:
-            if len(sae_stop_priority) >= MAX_SAE_STOPS_PER_QUERY:
-                break
-            m2 = tc["m2_sid"]
-            est_arr = origin_map[tc["o_sid"]][1] + tc["leg1_options"][0]["approx_min"] + tc["transfer_walk_min"] + 4.0
-            if est_arr <= SAE_HORIZON_MIN and m2 not in sae_stop_priority:
-                sae_stop_priority.append(m2)
+        if use_realtime:
+            for sid, _, _ in origin_stops:
+                s_obj = self.stops[sid]
+                if s_obj.get("agency") == "FGV":
+                    if s_obj["fgv_code"] not in fgv_codes and len(fgv_codes) < MAX_FGV_STATIONS_PER_QUERY:
+                        fgv_codes.append(s_obj["fgv_code"])
+                else:
+                    if len(sae_stops) < 8:
+                        sae_stops.append(sid)
 
-        sae_stop_priority = sae_stop_priority[:MAX_SAE_STOPS_PER_QUERY] if use_realtime else []
-        sae_results = await self.realtime.get_stops_arrivals(sae_stop_priority) if use_realtime else {}
+            for tc in top_transfers:
+                m2 = tc["m2_sid"]
+                s_obj = self.stops[m2]
+                est_arr = origin_map[tc["o_sid"]][1] + tc["leg1_options"][0]["approx_min"] + tc["transfer_walk_min"] + 4.0
+                if est_arr > SAE_HORIZON_MIN:
+                    continue
+                if s_obj.get("agency") == "FGV":
+                    if s_obj["fgv_code"] not in fgv_codes and len(fgv_codes) < MAX_FGV_STATIONS_PER_QUERY:
+                        fgv_codes.append(s_obj["fgv_code"])
+                else:
+                    if m2 not in sae_stops and len(sae_stops) < MAX_SAE_STOPS_PER_QUERY:
+                        sae_stops.append(m2)
 
-        # 4. Score Direct Options (including Common Lines direct corridors!)
+            coros = [self.realtime.get_stops_arrivals(sae_stops)]
+            if self.fgv_realtime and fgv_codes:
+                coros.append(self.fgv_realtime.get_stations_departures(fgv_codes, query_dt))
+            rt_batches = await asyncio.gather(*coros)
+            live_results: Dict[str, StopRealtimeResult] = {}
+            for b in rt_batches:
+                live_results.update(b)
+        else:
+            live_results = {}
+
+        # 4. Score Direct Options (Bus, Metro, or Tram — including Common Lines bundles!)
         scored_direct = []
-        # Group direct rides by (o_sid, d_sid) to detect direct Common Lines corridors!
-        direct_by_pair: Dict[Tuple[str, str], List[dict]] = defaultdict(list)
+        direct_by_pair: Dict[Tuple[str, str, str], List[dict]] = defaultdict(list)
         for d in direct_best.values():
-            direct_by_pair[(d["o_sid"], d["d_sid"])].append(d)
+            direct_by_pair[(d["o_sid"], d["d_sid"], d["mode"])].append(d)
 
-        for (o_sid, d_sid), rides in direct_by_pair.items():
+        for (o_sid, d_sid, mode), rides in direct_by_pair.items():
             rides.sort(key=lambda x: x["ride_min"])
             best_ride_min = rides[0]["ride_min"]
             corridor_rides = [r for r in rides if r["ride_min"] <= best_ride_min + 3.5]
 
-            # Evaluate each line's real wait (SAE or GTFS fallback)
             evaluated_lines = []
             for r in corridor_rides:
                 pat = self.patterns[r["pattern_id"]]
-                sae_arr = _match_sae_wait(sae_results.get(o_sid), r["line"], max(0.0, r["o_walk_min"] - 0.5))
-                if sae_arr is not None:
-                    wait_min = max(0.0, round(sae_arr.wait_min - r["o_walk_min"], 1))
-                    wait_source = "sae"
-                    eta_label = sae_arr.raw_text
+                board_ready_min = r["o_walk_min"] + r["o_access_min"]
+                live_arr = _match_live_wait(
+                    live_results.get(o_sid),
+                    r["line"],
+                    max(0.0, board_ready_min - 0.5),
+                    headsign_hint=r["headsign"] if r["agency"] == "FGV" else None,
+                )
+                if live_arr is not None:
+                    wait_min = max(0.0, round(live_arr.wait_min - board_ready_min, 1))
+                    wait_source = live_arr.source
+                    eta_label = live_arr.raw_text
                 else:
-                    gtfs_w, _ = _gtfs_next_wait_and_freq(pat, r["pos_o"], day_type, now_sec + int(r["o_walk_min"] * 60))
+                    gtfs_w, _ = _gtfs_next_wait_and_freq(pat, r["pos_o"], day_type, now_sec + int(board_ready_min * 60))
                     if gtfs_w is None:
                         continue
                     wait_min = gtfs_w
                     wait_source = "gtfs"
-                    eta_label = f"~{int(round(gtfs_w + r['o_walk_min']))} min (horario)"
+                    eta_label = f"~{int(round(gtfs_w + board_ready_min))} min (horario)"
 
-                total_min = round(r["o_walk_min"] + wait_min + r["ride_min"] + r["d_walk_min"], 1)
+                total_min = round(board_ready_min + wait_min + r["ride_min"] + r["d_walk_min"], 1)
                 evaluated_lines.append({**r, "wait_min": wait_min, "wait_source": wait_source, "eta_label": eta_label, "total_min": total_min})
 
             if not evaluated_lines:
@@ -448,13 +552,15 @@ class EmtRouter:
             evaluated_lines.sort(key=lambda x: x["total_min"])
             best = evaluated_lines[0]
             pat = self.patterns[best["pattern_id"]]
-            common_lines = [e["line"] for e in evaluated_lines[:4]]
+            common_lines = [e["display_line"] for e in evaluated_lines[:4]]
+            common_colors = {e["display_line"]: e["color"] for e in evaluated_lines[:4]}
             is_common = len(common_lines) > 1
-
             traffic_delta = round(best["ride_min"] - best["base_ride_min"], 1)
+
             scored_direct.append(
                 {
                     "kind": "direct_common" if is_common else "direct",
+                    "modes": [mode],
                     "perceived_min": best["total_min"],
                     "total_min": best["total_min"],
                     "walk_min": round(best["o_walk_min"] + best["d_walk_min"], 1),
@@ -463,7 +569,7 @@ class EmtRouter:
                     "traffic_delay_min": max(0.0, traffic_delta),
                     "transfers": 0,
                     "primary_lines": common_lines,
-                    "signature": ("D", best["line"], o_sid, d_sid),
+                    "signature": ("D", mode, best["line"], o_sid, d_sid),
                     "alerts": best["alerts"],
                     "legs": [
                         {
@@ -471,16 +577,20 @@ class EmtRouter:
                             "from_name": "Tu ubicación",
                             "to_name": self.stops[o_sid]["name"],
                             "to_stop_id": o_sid,
-                            "duration_min": best["o_walk_min"],
+                            "duration_min": round(best["o_walk_min"] + best["o_access_min"], 1),
                             "distance_m": round(origin_map[o_sid][0] * 1.25),
                             "coords": [[origin_lat, origin_lon], [self.stops[o_sid]["lat"], self.stops[o_sid]["lon"]]],
                         },
                         {
                             "type": "bus",
-                            "line": best["line"],
+                            "mode": mode,
+                            "agency": best["agency"],
+                            "line": best["display_line"],
+                            "raw_line": best["line"],
                             "common_lines": common_lines,
+                            "common_line_colors": common_colors,
                             "common_line_etas": [
-                                {"line": e["line"], "wait_min": e["wait_min"], "eta_label": e["eta_label"], "source": e["wait_source"]}
+                                {"line": e["display_line"], "color": e["color"], "wait_min": e["wait_min"], "eta_label": e["eta_label"], "source": e["wait_source"]}
                                 for e in evaluated_lines[:4]
                             ],
                             "color": best["color"],
@@ -513,7 +623,7 @@ class EmtRouter:
                 }
             )
 
-        # 5. Score 1-Transfer Hyperroute Options
+        # 5. Score 1-Transfer Multimodal Hyperroute Options
         scored_transfers = []
         for tc in top_transfers:
             o_sid = tc["o_sid"]
@@ -521,23 +631,28 @@ class EmtRouter:
             m2_sid = tc["m2_sid"]
             o_walk_min = origin_map[o_sid][1]
 
-            # Evaluate Leg 1 bundle (Common Lines from o_sid -> m_sid)
             eval_l1 = []
             for l1 in tc["leg1_options"]:
                 pat1 = self.patterns[l1["pattern_id"]]
                 ride1_min, base1_min, alerts1, bl1 = self._compute_ride_metrics(pat1, l1["pos_o"], l1["pos_m"])
-                sae_arr = _match_sae_wait(sae_results.get(o_sid), l1["line"], max(0.0, o_walk_min - 0.5))
-                if sae_arr is not None:
-                    w1 = max(0.0, round(sae_arr.wait_min - o_walk_min, 1))
-                    w1_src = "sae"
-                    w1_lbl = sae_arr.raw_text
+                board_ready1 = o_walk_min + l1["o_access_min"]
+                live_arr = _match_live_wait(
+                    live_results.get(o_sid),
+                    l1["line"],
+                    max(0.0, board_ready1 - 0.5),
+                    headsign_hint=l1["headsign"] if l1["agency"] == "FGV" else None,
+                )
+                if live_arr is not None:
+                    w1 = max(0.0, round(live_arr.wait_min - board_ready1, 1))
+                    w1_src = live_arr.source
+                    w1_lbl = live_arr.raw_text
                 else:
-                    gtfs_w, _ = _gtfs_next_wait_and_freq(pat1, l1["pos_o"], day_type, now_sec + int(o_walk_min * 60))
+                    gtfs_w, _ = _gtfs_next_wait_and_freq(pat1, l1["pos_o"], day_type, now_sec + int(board_ready1 * 60))
                     if gtfs_w is None:
                         continue
                     w1 = gtfs_w
                     w1_src = "gtfs"
-                    w1_lbl = f"~{int(round(gtfs_w + o_walk_min))} min (horario)"
+                    w1_lbl = f"~{int(round(gtfs_w + board_ready1))} min (horario)"
                 eval_l1.append(
                     {
                         **l1,
@@ -548,7 +663,7 @@ class EmtRouter:
                         "wait_min": w1,
                         "wait_source": w1_src,
                         "eta_label": w1_lbl,
-                        "arr_m_min": o_walk_min + w1 + ride1_min,
+                        "arr_m_min": board_ready1 + w1 + ride1_min,
                     }
                 )
             if not eval_l1:
@@ -556,18 +671,14 @@ class EmtRouter:
             eval_l1.sort(key=lambda x: x["arr_m_min"])
             best1 = eval_l1[0]
             pat1 = self.patterns[best1["pattern_id"]]
-            l1_common = [e["line"] for e in eval_l1[:4]]
+            l1_common = [e["display_line"] for e in eval_l1[:4]]
+            l1_colors = {e["display_line"]: e["color"] for e in eval_l1[:4]}
 
-            # Arrival time at transfer boarding stop m2_sid (in minutes from now)
             arr_m2_min = best1["arr_m_min"] + tc["transfer_walk_min"]
             min_board_m2 = arr_m2_min + MIN_TRANSFER_BUFFER_MIN
 
-            # Evaluate Leg 2 bundle (Common Lines from m2_sid -> d_sid)
-            # Rule from Section 4:
-            # - If within SAE horizon and SAE covers it -> use real SAE arrival with safety margin
-            # - Otherwise -> joint expected wait E[W] = 1 / (2 * sum(lambda_i)) across useful lines
-            sae_m2 = sae_results.get(m2_sid)
-            sae_leg2_hits = []
+            live_m2 = live_results.get(m2_sid)
+            live_leg2_hits = []
             sum_lambda = 0.0
             eval_l2 = []
             for l2 in tc["leg2_options"]:
@@ -575,7 +686,16 @@ class EmtRouter:
                 ride2_min, base2_min, alerts2, bl2 = self._compute_ride_metrics(pat2, l2["pos_m2"], l2["pos_d"])
                 _, freq = _gtfs_next_wait_and_freq(pat2, l2["pos_m2"], day_type, now_sec + int(min_board_m2 * 60))
                 sum_lambda += freq
-                sae_hit = _match_sae_wait(sae_m2, l2["line"], min_board_m2) if arr_m2_min <= SAE_HORIZON_MIN else None
+                live_hit = (
+                    _match_live_wait(
+                        live_m2,
+                        l2["line"],
+                        min_board_m2,
+                        headsign_hint=l2["headsign"] if l2["agency"] == "FGV" else None,
+                    )
+                    if arr_m2_min <= SAE_HORIZON_MIN
+                    else None
+                )
                 item2 = {
                     **l2,
                     "ride_min": ride2_min,
@@ -583,21 +703,22 @@ class EmtRouter:
                     "alerts": alerts2,
                     "has_bus_lane": bl2,
                     "freq": freq,
-                    "sae_hit": sae_hit,
+                    "live_hit": live_hit,
                 }
                 eval_l2.append(item2)
-                if sae_hit is not None:
-                    sae_leg2_hits.append(item2)
+                if live_hit is not None:
+                    live_leg2_hits.append(item2)
 
             if not eval_l2:
                 continue
 
-            if sae_leg2_hits:
-                sae_leg2_hits.sort(key=lambda x: (x["sae_hit"].wait_min - arr_m2_min) + x["ride_min"] + x["d_walk_min"])
-                best2 = sae_leg2_hits[0]
-                w2 = max(MIN_TRANSFER_BUFFER_MIN, round(best2["sae_hit"].wait_min - arr_m2_min, 1))
-                w2_src = "sae"
-                w2_lbl = f"{int(round(w2))} min (SAE)"
+            if live_leg2_hits:
+                live_leg2_hits.sort(key=lambda x: (x["live_hit"].wait_min - arr_m2_min) + x["ride_min"] + x["d_walk_min"])
+                best2 = live_leg2_hits[0]
+                w2 = max(MIN_TRANSFER_BUFFER_MIN, round(best2["live_hit"].wait_min - arr_m2_min, 1))
+                w2_src = best2["live_hit"].source
+                tag_src = "SAE" if w2_src == "sae" else "FGV"
+                w2_lbl = f"{int(round(w2))} min ({tag_src})"
             else:
                 eval_l2.sort(key=lambda x: x["ride_min"] + x["d_walk_min"])
                 best2 = eval_l2[0]
@@ -618,10 +739,11 @@ class EmtRouter:
                 w2_lbl = f"~{int(round(w2))} min (frec. conjunta)" if w2_src == "frequency" else f"~{int(round(w2))} min (horario)"
 
             pat2 = self.patterns[best2["pattern_id"]]
-            l2_common = [e["line"] for e in eval_l2[:4]]
+            l2_common = [e["display_line"] for e in eval_l2[:4]]
+            l2_colors = {e["display_line"]: e["color"] for e in eval_l2[:4]}
             d_sid = best2["d_sid"]
 
-            walk_total = round(o_walk_min + tc["transfer_walk_min"] + best2["d_walk_min"], 1)
+            walk_total = round(o_walk_min + best1["o_access_min"] + tc["transfer_walk_min"] + best2["d_walk_min"], 1)
             wait_total = round(best1["wait_min"] + w2, 1)
             bus_total = round(best1["ride_min"] + best2["ride_min"], 1)
             total_min = round(walk_total + wait_total + bus_total, 1)
@@ -632,6 +754,7 @@ class EmtRouter:
             combined_alerts = best1["alerts"] + [
                 a for a in best2["alerts"] if a["street"] not in {x["street"] for x in best1["alerts"]}
             ]
+            modes_used = list(dict.fromkeys([best1["mode"], best2["mode"]]))
 
             legs = [
                 {
@@ -639,16 +762,20 @@ class EmtRouter:
                     "from_name": "Tu ubicación",
                     "to_name": self.stops[o_sid]["name"],
                     "to_stop_id": o_sid,
-                    "duration_min": o_walk_min,
+                    "duration_min": round(o_walk_min + best1["o_access_min"], 1),
                     "distance_m": round(origin_map[o_sid][0] * 1.25),
                     "coords": [[origin_lat, origin_lon], [self.stops[o_sid]["lat"], self.stops[o_sid]["lon"]]],
                 },
                 {
                     "type": "bus",
-                    "line": best1["line"],
+                    "mode": best1["mode"],
+                    "agency": best1["agency"],
+                    "line": best1["display_line"],
+                    "raw_line": best1["line"],
                     "common_lines": l1_common,
+                    "common_line_colors": l1_colors,
                     "common_line_etas": [
-                        {"line": e["line"], "wait_min": e["wait_min"], "eta_label": e["eta_label"], "source": e["wait_source"]}
+                        {"line": e["display_line"], "color": e["color"], "wait_min": e["wait_min"], "eta_label": e["eta_label"], "source": e["wait_source"]}
                         for e in eval_l1[:4]
                     ],
                     "color": pat1["route_color"],
@@ -670,7 +797,7 @@ class EmtRouter:
                 },
             ]
 
-            if m_sid != m2_sid:
+            if m_sid != m2_sid or tc["transfer_walk_min"] > 0:
                 legs.append(
                     {
                         "type": "walk",
@@ -691,16 +818,21 @@ class EmtRouter:
             legs.append(
                 {
                     "type": "bus",
-                    "line": best2["line"],
+                    "mode": best2["mode"],
+                    "agency": best2["agency"],
+                    "line": best2["display_line"],
+                    "raw_line": best2["line"],
                     "common_lines": l2_common,
+                    "common_line_colors": l2_colors,
                     "common_line_etas": [
                         {
-                            "line": e["line"],
-                            "wait_min": round(max(MIN_TRANSFER_BUFFER_MIN, e["sae_hit"].wait_min - arr_m2_min), 1)
-                            if e["sae_hit"]
+                            "line": e["display_line"],
+                            "color": e["color"],
+                            "wait_min": round(max(MIN_TRANSFER_BUFFER_MIN, e["live_hit"].wait_min - arr_m2_min), 1)
+                            if e["live_hit"]
                             else w2,
-                            "eta_label": e["sae_hit"].raw_text if e["sae_hit"] else w2_lbl,
-                            "source": "sae" if e["sae_hit"] else w2_src,
+                            "eta_label": e["live_hit"].raw_text if e["live_hit"] else w2_lbl,
+                            "source": e["live_hit"].source if e["live_hit"] else w2_src,
                         }
                         for e in eval_l2[:4]
                     ],
@@ -737,6 +869,7 @@ class EmtRouter:
             scored_transfers.append(
                 {
                     "kind": "hyperroute",
+                    "modes": modes_used,
                     "perceived_min": perceived_min,
                     "total_min": total_min,
                     "walk_min": walk_total,
@@ -746,81 +879,91 @@ class EmtRouter:
                     "transfers": 1,
                     "transfer_stop_name": self.stops[m_sid]["name"],
                     "primary_lines": list(dict.fromkeys(l1_common[:3] + l2_common[:2])),
-                    "signature": ("T", best1["line"], best2["line"], m_sid),
+                    "signature": ("T", best1["display_line"], best2["display_line"], m_sid),
                     "alerts": combined_alerts,
                     "legs": legs,
                 }
             )
 
-        # 6. Select 2-3 clear comparative options:
-        #    - Fastest overall (Hyperroute or Direct)
-        #    - Best Direct (if not already #1)
-        #    - Best Hyperroute / Combined (if not already #1, and reasonably competitive)
-        #    - Distinct Alternative
+        # 6. Select 3-4 diverse comparative options (Fastest, Direct, Cross-Mode Alternative)
         scored_direct.sort(key=lambda x: x["perceived_min"])
         scored_transfers.sort(key=lambda x: x["perceived_min"])
 
         selected = []
         used_sigs = set()
 
-        def _add_option(opt: dict, badge: str, subtitle: str) -> None:
+        def _mode_word(mode: str) -> str:
+            return {"metro": "Metro", "tram": "Tranvía", "bus": "Bus"}.get(mode, "Bus")
+
+        def _build_summary(opt: dict) -> str:
+            t_legs = [l for l in opt["legs"] if l["type"] == "bus"]
+            if len(t_legs) == 1:
+                bl = t_legs[0]
+                mw = _mode_word(bl["mode"])
+                if len(bl["common_lines"]) > 1:
+                    return f"{mw} · Coge el primero ({', '.join(bl['common_lines'][:3])}) en {int(round(bl['wait_min']))} min · Directo"
+                return f"{mw} {bl['line']} directo (espera {int(round(bl['wait_min']))} min)"
+            bl1, bl2 = t_legs[0], t_legs[1]
+            l1_str = "/".join(bl1["common_lines"][:3])
+            l2_str = "/".join(bl2["common_lines"][:3])
+            return (
+                f"{_mode_word(bl1['mode'])} {l1_str} en {int(round(bl1['wait_min']))} min → "
+                f"Transbordo en {opt.get('transfer_stop_name', 'parada')} → {_mode_word(bl2['mode'])} {l2_str}"
+            )
+
+        def _add_option(opt: dict, badge: str) -> None:
             sig = opt["signature"]
             if sig in used_sigs:
                 return
             used_sigs.add(sig)
             opt_copy = {k: v for k, v in opt.items() if k != "signature"}
             opt_copy["badge"] = badge
-            opt_copy["summary"] = subtitle
+            opt_copy["summary"] = _build_summary(opt)
             selected.append(opt_copy)
 
-        def _build_summary(opt: dict) -> str:
-            bus_legs = [l for l in opt["legs"] if l["type"] == "bus"]
-            if len(bus_legs) == 1:
-                bl = bus_legs[0]
-                if len(bl["common_lines"]) > 1:
-                    lines_str = ", ".join(bl["common_lines"][:3])
-                    return f"Coge el primero ({lines_str}) en {int(round(bl['wait_min']))} min · Directo"
-                return f"Línea {bl['line']} directa (espera {int(round(bl['wait_min']))} min)"
-            bl1, bl2 = bus_legs[0], bus_legs[1]
-            l1_str = "/".join(bl1["common_lines"][:3])
-            l2_str = "/".join(bl2["common_lines"][:3])
-            return (
-                f"Coge {l1_str} en {int(round(bl1['wait_min']))} min → "
-                f"Transbordo en {opt.get('transfer_stop_name', 'parada')} → {l2_str}"
-            )
+        all_pool = sorted(scored_direct + scored_transfers, key=lambda x: x["perceived_min"])
+        best_overall = all_pool[0] if all_pool else None
+        best_direct = scored_direct[0] if scored_direct else None
+        best_bus_only = next((o for o in all_pool if set(o["modes"]) == {"bus"}), None)
+        best_rail = next((o for o in all_pool if "metro" in o["modes"] or "tram" in o["modes"]), None)
 
-        best_d = scored_direct[0] if scored_direct else None
-        best_t = scored_transfers[0] if scored_transfers else None
+        if best_overall:
+            has_rail = "metro" in best_overall["modes"] or "tram" in best_overall["modes"]
+            if best_overall["transfers"] == 0:
+                b_lbl = "Más rápida (Directa)"
+            elif has_rail and "bus" in best_overall["modes"]:
+                b_lbl = "Más rápida (Multimodal)"
+            elif has_rail:
+                b_lbl = "Más rápida (Metro / Tranvía)"
+            else:
+                b_lbl = "Más rápida (Combinada)"
+            _add_option(best_overall, b_lbl)
 
-        if best_t and (not best_d or best_t["perceived_min"] <= best_d["perceived_min"]):
-            _add_option(best_t, "Más rápida (Combinada)", _build_summary(best_t))
-            if best_d:
-                _add_option(best_d, "Opción directa", _build_summary(best_d))
-        elif best_d:
-            badge_d = "Más rápida (Líneas comunes)" if best_d["kind"] == "direct_common" else "Más rápida (Directa)"
-            _add_option(best_d, badge_d, _build_summary(best_d))
-            if best_t and best_t["total_min"] <= best_d["total_min"] + 12.0:
-                _add_option(best_t, "Alternativa combinada", _build_summary(best_t))
+        if best_direct and best_direct["signature"] not in used_sigs:
+            _add_option(best_direct, "Opción directa")
 
-        # Add a distinct 3rd option if available
-        pool = sorted(scored_direct + scored_transfers, key=lambda x: x["perceived_min"])
-        for cand in pool:
+        if best_rail and best_rail["signature"] not in used_sigs and len(selected) < 4:
+            if not best_overall or best_rail["total_min"] <= best_overall["total_min"] + 15.0:
+                lbl = "Opción Metro + Bus" if "bus" in best_rail["modes"] else "Opción Metro / Tranvía"
+                _add_option(best_rail, lbl)
+
+        if best_bus_only and best_bus_only["signature"] not in used_sigs and len(selected) < 4:
+            if not best_overall or best_bus_only["total_min"] <= best_overall["total_min"] + 15.0:
+                _add_option(best_bus_only, "Opción solo Bus EMT")
+
+        for cand in all_pool:
             if len(selected) >= 3:
                 break
             if cand["signature"] in used_sigs:
                 continue
-            # Ensure different primary line from already selected options
-            cand_main_line = next((l["line"] for l in cand["legs"] if l["type"] == "bus"), None)
-            existing_main_lines = {
-                next((l["line"] for l in s["legs"] if l["type"] == "bus"), None) for s in selected
-            }
-            if cand_main_line not in existing_main_lines or len(selected) < 2:
-                label = "Otra directa" if cand["transfers"] == 0 else "Alternativa combinada"
-                _add_option(cand, label, _build_summary(cand))
+            cand_main = next((l["line"] for l in cand["legs"] if l["type"] == "bus"), None)
+            existing_mains = {next((l["line"] for l in s["legs"] if l["type"] == "bus"), None) for s in selected}
+            if cand_main not in existing_mains or len(selected) < 2:
+                _add_option(cand, "Otra directa" if cand["transfers"] == 0 else "Alternativa combinada")
 
         compute_ms = round((time.perf_counter() - t0) * 1000, 1)
-        sae_ok_count = sum(1 for r in sae_results.values() if r.ok)
-        sae_cache_hits = sum(1 for r in sae_results.values() if r.from_cache)
+        sae_ok_count = sum(1 for k, r in live_results.items() if not k.startswith("FGV_") and r.ok)
+        fgv_ok_count = sum(1 for k, r in live_results.items() if k.startswith("FGV_") and r.ok)
 
         for opt in selected:
             arr_dt = query_dt + timedelta(minutes=float(opt["total_min"]))
@@ -837,9 +980,10 @@ class EmtRouter:
                 "compute_ms": compute_ms,
                 "direct_walk_min": direct_walk_min,
                 "direct_walk_m": round(direct_walk_m),
-                "sae_stops_queried": len(sae_stop_priority),
+                "sae_stops_queried": len(sae_stops),
                 "sae_stops_ok": sae_ok_count,
-                "sae_cache_hits": sae_cache_hits,
+                "fgv_stations_queried": len(fgv_codes),
+                "fgv_stations_ok": fgv_ok_count,
                 "traffic_updated_at": self.traffic.last_updated,
                 "traffic_summary": self.traffic.summary,
                 "timestamp": query_dt.isoformat(),

@@ -1,12 +1,15 @@
-// VLC // TRANSIT — Private Mobile-First PWA (Monochrome Monospace UI)
+// VLC // TRANSIT — Multimodal Mobile-First PWA (EMT Bus + Metrovalencia Metro/Tram)
 
 const VALENCIA_CENTER = [39.4699, -0.3763];
 const LS_GPS_KEY = "vlc_transit_last_gps";
+const LS_FAVS_KEY = "vlc_transit_saved_routes_v3";
 
-// Inline Monochrome Geometric SVG Icons (Zero Emojis)
+// Clean Vector SVG Icons (Zero Emojis)
 const ICONS = {
   walk: `<svg class="ico-xs" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2"/><path d="M12 8l-2 6 4 2 1 5M10 14l-3 5M9 10l6 1"/></svg>`,
   bus: `<svg class="ico-xs" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="14"/><path d="M4 11h16M7 18v2M17 18v2M7 14h2M15 14h2"/></svg>`,
+  metro: `<svg class="ico-xs" viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="15"/><path d="M5 10h14M8 14h2M14 14h2M7 18l-2 3M17 18l2 3"/></svg>`,
+  tram: `<svg class="ico-xs" viewBox="0 0 24 24"><path d="M8 3h8M12 3v3"/><rect x="5" y="6" width="14" height="12"/><path d="M5 12h14M7 18l-2 3M17 18l2 3"/></svg>`,
   clock: `<svg class="ico-xs" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>`,
   traffic: `<svg class="ico-xs" viewBox="0 0 24 24"><polygon points="12 3 22 20 2 20"/><path d="M12 10v4M12 17h.01"/></svg>`,
   lane: `<svg class="ico-xs" viewBox="0 0 24 24"><path d="M5 4v16M19 4v16M12 4v4M12 10v4M12 16v4"/></svg>`,
@@ -16,8 +19,6 @@ const ICONS = {
 };
 
 const state = {
-  user: null,
-  authMode: "login",
   activeView: "route",
   origin: null,
   dest: null,
@@ -28,13 +29,11 @@ const state = {
   planDest: null,
   planOptions: [],
   planSelectedIdx: 0,
-  // Favorites
-  favPlaces: [],
+  // Favorites (Origin -> Dest pairs that auto-update to live line status)
   favRoutes: [],
   favFormOrigin: null,
   favFormDest: null,
-  favFormPlace: null,
-  // Optional Map modal (initialized lazily)
+  // Optional Full-Color Map modal
   map: null,
   mapTrafficLayer: null,
   mapStopsLayer: null,
@@ -42,11 +41,9 @@ const state = {
   mapPickLayer: null,
   mapTrafficOn: false,
   mapStopsOn: false,
-  mapPickTarget: null, // "origin" | "dest" | null
+  mapPickTarget: null,
   mapPickedPoint: null,
 };
-
-// ---------- Helpers ----------
 
 function $(id) {
   return document.getElementById(id);
@@ -60,37 +57,23 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
-function favLocalKey() {
-  return `vlc_transit_favs_${state.user?.username || "anon"}`;
+function modeLabel(mode) {
+  if (mode === "metro") return "METRO";
+  if (mode === "tram") return "TRANVÍA";
+  return "BUS";
 }
 
-function saveFavsMirror() {
-  try {
-    localStorage.setItem(
-      favLocalKey(),
-      JSON.stringify({ places: state.favPlaces, routes: state.favRoutes })
-    );
-  } catch {}
-}
-
-function loadFavsMirror() {
-  try {
-    const raw = localStorage.getItem(favLocalKey());
-    if (raw) return JSON.parse(raw);
-  } catch {}
-  return { places: [], routes: [] };
+function modeIcon(mode) {
+  if (mode === "metro") return ICONS.metro;
+  if (mode === "tram") return ICONS.tram;
+  return ICONS.bus;
 }
 
 async function apiFetch(url, opts = {}) {
   const res = await fetch(url, {
-    credentials: "same-origin",
     headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
     ...opts,
   });
-  if (res.status === 401 && !url.startsWith("/api/auth/")) {
-    showAuthGate();
-    throw new Error("Sesión expirada");
-  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.detail || `Error ${res.status}`);
@@ -98,65 +81,22 @@ async function apiFetch(url, opts = {}) {
   return data;
 }
 
-// ---------- Auth Gate ----------
-
-function showAuthGate() {
-  state.user = null;
-  document.title = "Acceso Privado";
-  $("auth-gate").classList.remove("hidden");
-  $("app-shell").classList.add("hidden");
-}
-
-function showAppShell(user) {
-  state.user = user;
-  document.title = "VLC // TRANSIT";
-  $("user-badge").textContent = user.display_name || user.username;
-  $("auth-gate").classList.add("hidden");
-  $("app-shell").classList.remove("hidden");
-  initAfterLogin();
-}
-
-function setAuthMode(mode) {
-  state.authMode = mode;
-  $("tab-login").classList.toggle("active", mode === "login");
-  $("tab-register").classList.toggle("active", mode === "register");
-  $("auth-display-wrap").classList.toggle("hidden", mode !== "register");
-  $("auth-password").autocomplete = mode === "register" ? "new-password" : "current-password";
-  $("auth-submit").textContent = mode === "register" ? "CREAR CUENTA" : "ENTRAR";
-  $("auth-error").classList.add("hidden");
-}
-
-$("tab-login").addEventListener("click", () => setAuthMode("login"));
-$("tab-register").addEventListener("click", () => setAuthMode("register"));
-
-$("auth-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const errEl = $("auth-error");
-  errEl.classList.add("hidden");
-  const btn = $("auth-submit");
-  btn.disabled = true;
-
+function saveFavsMirror() {
   try {
-    const endpoint = state.authMode === "register" ? "/api/auth/register" : "/api/auth/login";
-    const body = {
-      username: $("auth-username").value.trim(),
-      password: $("auth-password").value,
-      display_name: state.authMode === "register" ? $("auth-display").value.trim() || null : null,
-    };
-    const data = await apiFetch(endpoint, { method: "POST", body: JSON.stringify(body) });
-    showAppShell(data.user);
-  } catch (err) {
-    errEl.textContent = err.message;
-    errEl.classList.remove("hidden");
-  } finally {
-    btn.disabled = false;
-  }
-});
+    localStorage.setItem(LS_FAVS_KEY, JSON.stringify(state.favRoutes));
+  } catch {}
+}
 
-$("btn-logout").addEventListener("click", async () => {
-  await apiFetch("/api/auth/logout", { method: "POST" }).catch(() => {});
-  showAuthGate();
-});
+function loadFavsMirror() {
+  try {
+    const raw = localStorage.getItem(LS_FAVS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {}
+  return [];
+}
 
 // ---------- View Switching ----------
 
@@ -170,6 +110,8 @@ function switchView(viewName) {
   });
   if (viewName === "favs") {
     renderFavorites();
+    // Automatically refresh live status of all saved Origin -> Dest favorites!
+    refreshAllFavoritesLive();
   }
 }
 
@@ -234,7 +176,6 @@ function requestGpsPosition(manual = false) {
 }
 
 async function initSmartGps() {
-  // 1. Immediately restore saved GPS without asking permission again
   const saved = loadLastGps();
   if (saved) {
     applyOrigin({ lat: saved.lat, lon: saved.lon, name: "Ubicación actual (GPS)", portal: "" });
@@ -242,15 +183,11 @@ async function initSmartGps() {
     applyOrigin({ lat: 39.4698, lon: -0.3764, name: "Plaça de l'Ajuntament", portal: "" });
   }
 
-  // 2. Only silently refresh GPS if permission was ALREADY granted (never prompts!)
   if (navigator.permissions && navigator.permissions.query) {
     try {
       const perm = await navigator.permissions.query({ name: "geolocation" });
-      if (perm.state === "granted") {
-        // Refresh silently only if saved is older than 2 min
-        if (!saved || Date.now() - saved.ts > 120000) {
-          requestGpsPosition(false);
-        }
+      if (perm.state === "granted" && (!saved || Date.now() - saved.ts > 120000)) {
+        requestGpsPosition(false);
       }
     } catch {}
   }
@@ -258,7 +195,7 @@ async function initSmartGps() {
 
 $("btn-gps").addEventListener("click", () => requestGpsPosition(true));
 
-// ---------- Bilingual Address + Portal Autocomplete ----------
+// ---------- Bilingual Address + Portal + Metro/Tram Autocomplete ----------
 
 function setupAddressSearch(inputEl, portalEl, sugEl, onSelect) {
   let timer = null;
@@ -291,16 +228,23 @@ function setupAddressSearch(inputEl, portalEl, sugEl, onSelect) {
       }
 
       sugEl.innerHTML = items
-        .map(
-          (it, idx) => `
+        .map((it, idx) => {
+          const badge = it.exact_portal
+            ? `<span class="s-badge portal">PORTAL</span>`
+            : it.kind === "metro"
+            ? `<span class="s-badge metro">FGV</span>`
+            : it.kind === "stop"
+            ? `<span class="s-badge emt">EMT</span>`
+            : "";
+          return `
           <div class="suggestion-item" data-idx="${idx}">
             <div class="s-title">
               <span>${escapeHtml(it.label)}</span>
-              ${it.exact_portal ? `<span class="s-badge">PORTAL</span>` : it.kind === "stop" ? `<span class="s-badge">EMT</span>` : ""}
+              ${badge}
             </div>
             <div class="s-sub">${escapeHtml(it.sublabel)}</div>
-          </div>`
-        )
+          </div>`;
+        })
         .join("");
       sugEl.classList.remove("hidden");
       sugEl.querySelectorAll(".suggestion-item").forEach((el) => {
@@ -319,14 +263,14 @@ function setupAddressSearch(inputEl, portalEl, sugEl, onSelect) {
 
   inputEl.addEventListener("input", () => {
     clearTimeout(timer);
-    timer = setTimeout(() => runSearch(false), 260);
+    timer = setTimeout(() => runSearch(false), 240);
   });
 
   if (portalEl) {
     portalEl.addEventListener("input", () => {
       if (inputEl.value.trim().length >= 2) {
         clearTimeout(timer);
-        timer = setTimeout(() => runSearch(false), 320);
+        timer = setTimeout(() => runSearch(false), 300);
       }
     });
     portalEl.addEventListener("change", () => {
@@ -343,7 +287,6 @@ function setupAddressSearch(inputEl, portalEl, sugEl, onSelect) {
   });
 }
 
-// Helper: if user typed text without clicking dropdown, resolve it cleanly before routing
 async function ensureResolved(loc, inputEl, portalEl) {
   const text = inputEl.value.trim();
   const portal = portalEl ? portalEl.value.trim() : "";
@@ -361,27 +304,12 @@ async function ensureResolved(loc, inputEl, portalEl) {
   return { lat: first.lat, lon: first.lon, name: first.label, portal: first.portal || portal };
 }
 
-setupAddressSearch($("origin-input"), $("origin-portal"), $("origin-suggestions"), (loc) => {
-  state.origin = loc;
-});
-setupAddressSearch($("dest-input"), $("dest-portal"), $("dest-suggestions"), (loc) => {
-  state.dest = loc;
-});
-setupAddressSearch($("plan-origin-input"), $("plan-origin-portal"), $("plan-origin-suggestions"), (loc) => {
-  state.planOrigin = loc;
-});
-setupAddressSearch($("plan-dest-input"), $("plan-dest-portal"), $("plan-dest-suggestions"), (loc) => {
-  state.planDest = loc;
-});
-setupAddressSearch($("fav-route-origin"), $("fav-route-origin-portal"), $("fav-route-origin-sug"), (loc) => {
-  state.favFormOrigin = loc;
-});
-setupAddressSearch($("fav-route-dest"), $("fav-route-dest-portal"), $("fav-route-dest-sug"), (loc) => {
-  state.favFormDest = loc;
-});
-setupAddressSearch($("fav-place-addr"), $("fav-place-portal"), $("fav-place-addr-sug"), (loc) => {
-  state.favFormPlace = loc;
-});
+setupAddressSearch($("origin-input"), $("origin-portal"), $("origin-suggestions"), (loc) => { state.origin = loc; });
+setupAddressSearch($("dest-input"), $("dest-portal"), $("dest-suggestions"), (loc) => { state.dest = loc; });
+setupAddressSearch($("plan-origin-input"), $("plan-origin-portal"), $("plan-origin-suggestions"), (loc) => { state.planOrigin = loc; });
+setupAddressSearch($("plan-dest-input"), $("plan-dest-portal"), $("plan-dest-suggestions"), (loc) => { state.planDest = loc; });
+setupAddressSearch($("fav-route-origin"), $("fav-route-origin-portal"), $("fav-route-origin-sug"), (loc) => { state.favFormOrigin = loc; });
+setupAddressSearch($("fav-route-dest"), $("fav-route-dest-portal"), $("fav-route-dest-sug"), (loc) => { state.favFormDest = loc; });
 
 $("btn-swap").addEventListener("click", () => {
   const tmpLoc = state.origin;
@@ -397,14 +325,14 @@ $("btn-swap").addEventListener("click", () => {
   $("dest-portal").value = tmpPortal;
 });
 
-// ---------- Route Cards Renderer (Shared by Route & Plan Views) ----------
+// ---------- Multimodal Colored Route Cards ----------
 
 function renderRouteCards(containerEl, options, selectedIdx, onSelect, context) {
   if (!options.length) {
     containerEl.innerHTML = `
       <div class="empty-box">
         <p class="empty-title">SIN RUTAS DISPONIBLES</p>
-        <p class="empty-desc">Comprueba que origen y destino estén dentro del área de EMT València.</p>
+        <p class="empty-desc">Comprueba que origen y destino estén dentro del área de València.</p>
       </div>`;
     return;
   }
@@ -412,19 +340,31 @@ function renderRouteCards(containerEl, options, selectedIdx, onSelect, context) 
   containerEl.innerHTML = options
     .map((opt, idx) => {
       const isSelected = idx === selectedIdx;
-      const busLegs = opt.legs.filter((l) => l.type === "bus");
-      const linesHtml = busLegs
-        .map((bl, bi) => {
+      const tLegs = opt.legs.filter((l) => l.type === "bus");
+      const linesHtml = tLegs
+        .map((bl) => {
+          const colors = bl.common_line_colors || {};
           const grp = (bl.common_lines || [bl.line])
-            .map((ln) => `<span class="line-box ${bi > 0 ? "alt" : ""}">${escapeHtml(ln)}</span>`)
+            .map((ln) => {
+              const bg = colors[ln] || bl.color || "#dc2626";
+              return `<span class="line-box" style="background:${escapeHtml(bg)}">${escapeHtml(ln)}</span>`;
+            })
             .join(`<span class="line-sep">/</span>`);
-          return grp;
+          return `<span class="mode-mini">${modeLabel(bl.mode)}</span>${grp}`;
         })
         .join(`<span class="line-sep">&rarr;</span>`);
 
-      const usesSae = busLegs.some((b) => b.wait_source === "sae");
-      const hasBusLane = busLegs.some((b) => b.has_bus_lane);
-      const isPrimary = idx === 0;
+      const usesLive = tLegs.some((b) => b.wait_source === "sae" || b.wait_source === "fgv_live");
+      const liveTag = tLegs.some((b) => b.wait_source === "sae") && tLegs.some((b) => b.wait_source === "fgv_live")
+        ? "SAE+FGV"
+        : tLegs.some((b) => b.wait_source === "fgv_live")
+        ? "FGV VIVO"
+        : usesLive
+        ? "SAE"
+        : "GTFS";
+      const hasDedicated = tLegs.some((b) => b.has_bus_lane);
+      const hasRail = (opt.modes || []).includes("metro") || (opt.modes || []).includes("tram");
+      const badgeCls = idx === 0 ? "primary" : hasRail ? "rail" : "";
 
       const alertsHtml = (opt.alerts || []).length
         ? `<div class="alert-strip">${ICONS.traffic}<span>${escapeHtml(
@@ -443,28 +383,29 @@ function renderRouteCards(containerEl, options, selectedIdx, onSelect, context) 
                 if (leg.type === "walk") {
                   return `
                     <div class="leg-row">
-                      <div class="leg-ico-box">${ICONS.walk}</div>
+                      <div class="leg-ico-box walk">${ICONS.walk}</div>
                       <div class="leg-content">
-                        <div class="leg-title">${leg.is_transfer ? "Transbordo a pie" : "Caminar"} &rarr; ${escapeHtml(leg.to_name)}</div>
-                        <div class="leg-meta">${leg.duration_min} min · ${leg.distance_m} m</div>
+                        <div class="leg-title">${leg.is_transfer ? "Transbordo" : "Caminar"} &rarr; ${escapeHtml(leg.to_name)}</div>
+                        <div class="leg-meta">${leg.duration_min} min${leg.distance_m > 0 ? ` · ${leg.distance_m} m` : " · cambio de andén"}</div>
                       </div>
                     </div>`;
                 }
                 const etas = (leg.common_line_etas || [])
-                  .map((e) => `L${e.line}: ${e.eta_label}`)
+                  .map((e) => `${e.line}: ${e.eta_label}`)
                   .join(" · ");
+                const legColor = leg.color || "#dc2626";
                 return `
                   <div class="leg-row">
-                    <div class="leg-ico-box">${ICONS.bus}</div>
+                    <div class="leg-ico-box" style="background:${escapeHtml(legColor)};border-color:${escapeHtml(legColor)}">${modeIcon(leg.mode)}</div>
                     <div class="leg-content">
-                      <div class="leg-title">${
+                      <div class="leg-title">${modeLabel(leg.mode)} ${
                         leg.common_lines.length > 1
-                          ? `Primero de (${escapeHtml(leg.common_lines.join(", "))})`
-                          : `Línea ${escapeHtml(leg.line)}`
+                          ? `(${escapeHtml(leg.common_lines.join(" / "))})`
+                          : escapeHtml(leg.line)
                       } · ${escapeHtml(leg.from_name)} &rarr; ${escapeHtml(leg.to_name)}</div>
                       <div class="leg-meta">Espera: ${escapeHtml(leg.eta_label)} · Trayecto: ${leg.duration_min} min (${leg.stops_count} paradas)${
                         leg.traffic_delay_min > 0 ? ` · +${leg.traffic_delay_min} min tráfico` : ""
-                      }${leg.has_bus_lane ? " · Carril bus" : ""}</div>
+                      }${leg.mode === "bus" && leg.has_bus_lane ? " · Carril bus" : leg.mode !== "bus" ? " · Sin tráfico" : ""}</div>
                       ${leg.common_lines.length > 1 ? `<div class="leg-meta">${escapeHtml(etas)}</div>` : ""}
                     </div>
                   </div>`;
@@ -472,7 +413,7 @@ function renderRouteCards(containerEl, options, selectedIdx, onSelect, context) 
               .join("")}
           </div>
           <div class="card-actions">
-            <button class="btn-secondary btn-open-route-map" type="button">${ICONS.map} VER EN MAPA</button>
+            <button class="btn-secondary btn-accent-blue btn-open-route-map" type="button">${ICONS.map} VER EN MAPA</button>
             <button class="btn-secondary btn-save-route-fav" type="button">${ICONS.star} GUARDAR FAVORITO</button>
           </div>`
         : "";
@@ -481,7 +422,7 @@ function renderRouteCards(containerEl, options, selectedIdx, onSelect, context) 
         <article class="route-card ${isSelected ? "selected" : ""}" data-idx="${idx}">
           <div class="card-header">
             <div>
-              <span class="card-badge ${isPrimary ? "primary" : ""}">${escapeHtml(opt.badge)}</span>
+              <span class="card-badge ${badgeCls}">${escapeHtml(opt.badge)}</span>
               <div class="line-row">${linesHtml}</div>
             </div>
             <div class="card-time-block">
@@ -492,10 +433,10 @@ function renderRouteCards(containerEl, options, selectedIdx, onSelect, context) 
           <div class="card-summary">${escapeHtml(opt.summary)}</div>
           <div class="metrics-grid">
             <span class="metric-item">${ICONS.walk} ${opt.walk_min}m</span>
-            <span class="metric-item ${usesSae ? "emph" : ""}">${ICONS.clock} ${opt.wait_min}m ${usesSae ? "SAE" : "GTFS"}</span>
-            <span class="metric-item">${ICONS.bus} ${opt.bus_min}m</span>
-            ${opt.traffic_delay_min > 0 ? `<span class="metric-item emph">${ICONS.traffic} +${opt.traffic_delay_min}m</span>` : ""}
-            ${hasBusLane ? `<span class="metric-item">${ICONS.lane} BUS</span>` : ""}
+            <span class="metric-item ${usesLive ? "live" : ""}">${ICONS.clock} ${opt.wait_min}m ${liveTag}</span>
+            <span class="metric-item">${hasRail ? ICONS.metro : ICONS.bus} ${opt.bus_min}m</span>
+            ${opt.traffic_delay_min > 0 ? `<span class="metric-item warn">${ICONS.traffic} +${opt.traffic_delay_min}m</span>` : ""}
+            ${hasDedicated && !hasRail ? `<span class="metric-item lane">${ICONS.lane} CARRIL BUS</span>` : ""}
           </div>
           ${alertsHtml}
           ${detailHtml}
@@ -506,8 +447,7 @@ function renderRouteCards(containerEl, options, selectedIdx, onSelect, context) 
   containerEl.querySelectorAll(".route-card").forEach((card) => {
     card.addEventListener("click", (e) => {
       if (e.target.closest("button")) return;
-      const idx = Number(card.dataset.idx);
-      onSelect(idx);
+      onSelect(Number(card.dataset.idx));
     });
   });
 
@@ -522,34 +462,36 @@ function renderRouteCards(containerEl, options, selectedIdx, onSelect, context) 
   if (saveBtn) {
     saveBtn.addEventListener("click", async () => {
       const defName = `${context.origin.name.split(",")[0]} -> ${context.dest.name.split(",")[0]}`;
-      const name = prompt("Nombre para este trayecto favorito:", defName);
+      const name = prompt("Nombre para este trayecto favorito (Origen -> Destino):", defName);
       if (!name) return;
+      const payload = {
+        name: name.trim(),
+        origin_name: context.origin.name,
+        origin_lat: context.origin.lat,
+        origin_lon: context.origin.lon,
+        dest_name: context.dest.name,
+        dest_lat: context.dest.lat,
+        dest_lon: context.dest.lon,
+        default_time: context.defaultTime || null,
+      };
       try {
         const res = await apiFetch("/api/favorites/routes", {
           method: "POST",
-          body: JSON.stringify({
-            name: name.trim(),
-            origin_name: context.origin.name,
-            origin_lat: context.origin.lat,
-            origin_lon: context.origin.lon,
-            dest_name: context.dest.name,
-            dest_lat: context.dest.lat,
-            dest_lon: context.dest.lon,
-            default_time: context.defaultTime || null,
-          }),
+          body: JSON.stringify(payload),
         });
         state.favRoutes.unshift(res.route);
-        saveFavsMirror();
-        saveBtn.textContent = "GUARDADO";
-        saveBtn.disabled = true;
-      } catch (err) {
-        alert(err.message);
+      } catch {
+        state.favRoutes.unshift({ id: Date.now(), ...payload });
       }
+      saveFavsMirror();
+      renderQuickFavsStrip();
+      saveBtn.textContent = "GUARDADO";
+      saveBtn.disabled = true;
     });
   }
 }
 
-// ---------- Calculate Live Route (View 1) ----------
+// ---------- Live Route Calculation (View 1) ----------
 
 async function calculateLiveRoute() {
   const btn = $("btn-calc");
@@ -557,13 +499,13 @@ async function calculateLiveRoute() {
   btn.disabled = true;
   btn.textContent = "...";
   statusEl.classList.remove("hidden");
-  statusEl.textContent = "Consultando SAE en vivo y tráfico...";
+  statusEl.textContent = "Consultando EMT SAE, Metrovalencia y tráfico...";
 
   try {
     state.origin = await ensureResolved(state.origin, $("origin-input"), $("origin-portal"));
     state.dest = await ensureResolved(state.dest, $("dest-input"), $("dest-portal"));
     if (!state.origin || !state.dest) {
-      statusEl.textContent = "Indica un origen y un destino válidos en València.";
+      statusEl.textContent = "Indica un origen y destino válidos en València.";
       return;
     }
 
@@ -579,7 +521,7 @@ async function calculateLiveRoute() {
     state.selectedIdx = 0;
 
     const m = data.meta || {};
-    statusEl.innerHTML = `<span>${m.compute_ms || 0} ms · ${m.sae_stops_ok || 0}/${m.sae_stops_queried || 0} paradas SAE</span><span>A pie: ${m.direct_walk_min || "-"} min</span>`;
+    statusEl.innerHTML = `<span>${m.compute_ms || 0} ms · EMT ${m.sae_stops_ok || 0}/${m.sae_stops_queried || 0} · FGV ${m.fgv_stations_ok || 0}/${m.fgv_stations_queried || 0}</span><span>A pie: ${m.direct_walk_min || "-"} min</span>`;
 
     const rerender = (idx) => {
       state.selectedIdx = idx;
@@ -629,7 +571,7 @@ async function calculatePlannedRoute() {
   btn.disabled = true;
   btn.textContent = "ESTIMANDO...";
   statusEl.classList.remove("hidden");
-  statusEl.textContent = "Calculando estimación para la hora elegida...";
+  statusEl.textContent = "Calculando estimación multimodal para la hora elegida...";
 
   try {
     state.planOrigin = await ensureResolved(state.planOrigin, $("plan-origin-input"), $("plan-origin-portal"));
@@ -656,7 +598,7 @@ async function calculatePlannedRoute() {
     state.planSelectedIdx = 0;
 
     const m = data.meta || {};
-    const modeLbl = m.mode === "realtime" ? "SAE EN VIVO" : "HORARIO GTFS + TRÁFICO ACTUAL";
+    const modeLbl = m.mode === "realtime" ? "TIEMPO REAL" : "GTFS + TRÁFICO ACTUAL";
     statusEl.innerHTML = `<span>SALIDA ${escapeHtml(m.planned_time || depTime)} · ${modeLbl}</span><span>${m.compute_ms || 0} ms</span>`;
 
     const rerender = (idx) => {
@@ -678,43 +620,43 @@ async function calculatePlannedRoute() {
 
 $("btn-plan-calc").addEventListener("click", calculatePlannedRoute);
 
-// ---------- Favorites (View 3 + Quick Strip) ----------
+// ---------- Live-Updating Favorites (Origin -> Dest Pairs) ----------
 
 async function loadFavorites() {
   const local = loadFavsMirror();
   try {
-    const server = await apiFetch("/api/favorites");
-    // Merge server favorites with local mirror (protects against Render free-tier sleep)
-    const serverPlaces = server.places || [];
+    const server = await apiFetch("/api/favorites/routes");
     const serverRoutes = server.routes || [];
-    state.favPlaces = serverPlaces.length ? serverPlaces : local.places;
-    state.favRoutes = serverRoutes.length ? serverRoutes : local.routes;
+    // Prefer local device list if server ephemeral storage reset, otherwise sync
+    state.favRoutes = serverRoutes.length ? serverRoutes : local;
     saveFavsMirror();
   } catch {
-    state.favPlaces = local.places;
-    state.favRoutes = local.routes;
+    state.favRoutes = local;
   }
-  renderRoutePlacesStrip();
+  renderQuickFavsStrip();
   renderFavorites();
 }
 
-function renderRoutePlacesStrip() {
-  const strip = $("route-places-strip");
-  if (!state.favPlaces.length) {
+function renderQuickFavsStrip() {
+  const strip = $("route-favs-strip");
+  if (!state.favRoutes.length) {
     strip.classList.add("hidden");
     return;
   }
   strip.classList.remove("hidden");
-  strip.innerHTML = state.favPlaces
+  strip.innerHTML = state.favRoutes
+    .slice(0, 6)
     .map(
-      (p, idx) =>
-        `<button class="place-chip" type="button" data-idx="${idx}" title="Fijar como destino">${escapeHtml(p.label)}</button>`
+      (r, idx) =>
+        `<button class="place-chip" type="button" data-idx="${idx}">${escapeHtml(r.name)}</button>`
     )
     .join("");
   strip.querySelectorAll(".place-chip").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const p = state.favPlaces[Number(btn.dataset.idx)];
-      applyDest({ lat: p.lat, lon: p.lon, name: p.address, portal: "" });
+      const r = state.favRoutes[Number(btn.dataset.idx)];
+      applyOrigin({ lat: r.origin_lat, lon: r.origin_lon, name: r.origin_name, portal: "" });
+      applyDest({ lat: r.dest_lat, lon: r.dest_lon, name: r.dest_name, portal: "" });
+      calculateLiveRoute();
     });
   });
 }
@@ -722,122 +664,78 @@ function renderRoutePlacesStrip() {
 function renderFavorites() {
   const routesEl = $("fav-routes-list");
   if (!state.favRoutes.length) {
-    routesEl.innerHTML = `<div class="empty-box"><p class="empty-desc">Aún no tienes trayectos favoritos. Pulsa "+ AÑADIR" o guarda cualquier ruta tras calcularla.</p></div>`;
-  } else {
-    routesEl.innerHTML = state.favRoutes
-      .map(
-        (r, idx) => `
-        <div class="fav-card" data-route-idx="${idx}">
-          <div class="fav-top">
-            <div>
-              <div class="fav-title">${escapeHtml(r.name)}</div>
-              <div class="fav-sub">${escapeHtml(r.origin_name)} &rarr; ${escapeHtml(r.dest_name)}${
-                r.default_time ? ` · Habitual ${escapeHtml(r.default_time)}` : ""
-              }</div>
-            </div>
-            <button class="btn-mini btn-del-fav-route" data-id="${r.id}" type="button" title="Eliminar">${ICONS.trash}</button>
-          </div>
-          <div class="fav-live-box hidden" id="fav-live-${idx}"></div>
-          <div class="fav-actions">
-            <button class="btn-primary btn-check-fav-now" data-idx="${idx}" type="button">ESTADO AHORA</button>
-            <button class="btn-secondary btn-open-fav-route" data-idx="${idx}" type="button">ABRIR EN RUTA</button>
-            <button class="btn-secondary btn-plan-fav-route" data-idx="${idx}" type="button">PLANIFICAR HORA</button>
-          </div>
-        </div>`
-      )
-      .join("");
-
-    routesEl.querySelectorAll(".btn-check-fav-now").forEach((b) => {
-      b.addEventListener("click", () => checkFavoriteNow(Number(b.dataset.idx)));
-    });
-    routesEl.querySelectorAll(".btn-open-fav-route").forEach((b) => {
-      b.addEventListener("click", () => {
-        const r = state.favRoutes[Number(b.dataset.idx)];
-        applyOrigin({ lat: r.origin_lat, lon: r.origin_lon, name: r.origin_name, portal: "" });
-        applyDest({ lat: r.dest_lat, lon: r.dest_lon, name: r.dest_name, portal: "" });
-        switchView("route");
-        calculateLiveRoute();
-      });
-    });
-    routesEl.querySelectorAll(".btn-plan-fav-route").forEach((b) => {
-      b.addEventListener("click", () => {
-        const r = state.favRoutes[Number(b.dataset.idx)];
-        state.planOrigin = { lat: r.origin_lat, lon: r.origin_lon, name: r.origin_name, portal: "" };
-        state.planDest = { lat: r.dest_lat, lon: r.dest_lon, name: r.dest_name, portal: "" };
-        $("plan-origin-input").value = r.origin_name;
-        $("plan-dest-input").value = r.dest_name;
-        if (r.default_time) $("plan-time").value = r.default_time;
-        switchView("plan");
-        calculatePlannedRoute();
-      });
-    });
-    routesEl.querySelectorAll(".btn-del-fav-route").forEach((b) => {
-      b.addEventListener("click", async () => {
-        const id = Number(b.dataset.id);
-        await apiFetch(`/api/favorites/routes/${id}`, { method: "DELETE" }).catch(() => {});
-        state.favRoutes = state.favRoutes.filter((x) => x.id !== id);
-        saveFavsMirror();
-        renderFavorites();
-      });
-    });
+    routesEl.innerHTML = `
+      <div class="empty-box">
+        <p class="empty-title">SIN FAVORITOS GUARDADOS</p>
+        <p class="empty-desc">Pulsa "+ AÑADIR" o guarda cualquier trayecto tras calcularlo. Cada vez que abras esta pestaña se actualizará automáticamente con el estado en vivo de bus, metro y tranvía.</p>
+      </div>`;
+    return;
   }
 
-  const placesEl = $("fav-places-list");
-  if (!state.favPlaces.length) {
-    placesEl.innerHTML = `<div class="empty-box"><p class="empty-desc">Añade tus direcciones habituales (Casa, Trabajo...) con calle y portal para usarlas en un toque.</p></div>`;
-  } else {
-    placesEl.innerHTML = state.favPlaces
-      .map(
-        (p, idx) => `
-        <div class="fav-card">
-          <div class="fav-top">
-            <div>
-              <div class="fav-title">${escapeHtml(p.label)}</div>
-              <div class="fav-sub">${escapeHtml(p.address)}</div>
-            </div>
-            <button class="btn-mini btn-del-fav-place" data-id="${p.id}" type="button" title="Eliminar">${ICONS.trash}</button>
+  routesEl.innerHTML = state.favRoutes
+    .map(
+      (r, idx) => `
+      <article class="fav-card" data-route-idx="${idx}">
+        <div class="fav-top">
+          <div>
+            <div class="fav-title">${escapeHtml(r.name)}</div>
+            <div class="fav-sub">${escapeHtml(r.origin_name)} &rarr; ${escapeHtml(r.dest_name)}${
+              r.default_time ? ` · Habitual ${escapeHtml(r.default_time)}` : ""
+            }</div>
           </div>
-          <div class="fav-actions">
-            <button class="btn-secondary btn-place-origin" data-idx="${idx}" type="button">COMO ORIGEN</button>
-            <button class="btn-secondary btn-place-dest" data-idx="${idx}" type="button">COMO DESTINO</button>
-          </div>
-        </div>`
-      )
-      .join("");
+          <button class="btn-mini btn-del-fav-route" data-id="${r.id}" type="button" title="Eliminar">${ICONS.trash}</button>
+        </div>
+        <div class="fav-live-box loading" id="fav-live-${idx}">Actualizando estado actual de líneas...</div>
+        <div class="fav-actions">
+          <button class="btn-primary btn-open-fav-route" data-idx="${idx}" type="button">VER OPCIONES</button>
+          <button class="btn-secondary btn-plan-fav-route" data-idx="${idx}" type="button">OTRA HORA</button>
+        </div>
+      </article>`
+    )
+    .join("");
 
-    placesEl.querySelectorAll(".btn-place-origin").forEach((b) => {
-      b.addEventListener("click", () => {
-        const p = state.favPlaces[Number(b.dataset.idx)];
-        applyOrigin({ lat: p.lat, lon: p.lon, name: p.address, portal: "" });
-        switchView("route");
-      });
+  routesEl.querySelectorAll(".btn-open-fav-route").forEach((b) => {
+    b.addEventListener("click", () => {
+      const r = state.favRoutes[Number(b.dataset.idx)];
+      applyOrigin({ lat: r.origin_lat, lon: r.origin_lon, name: r.origin_name, portal: "" });
+      applyDest({ lat: r.dest_lat, lon: r.dest_lon, name: r.dest_name, portal: "" });
+      switchView("route");
+      calculateLiveRoute();
     });
-    placesEl.querySelectorAll(".btn-place-dest").forEach((b) => {
-      b.addEventListener("click", () => {
-        const p = state.favPlaces[Number(b.dataset.idx)];
-        applyDest({ lat: p.lat, lon: p.lon, name: p.address, portal: "" });
-        switchView("route");
-      });
+  });
+
+  routesEl.querySelectorAll(".btn-plan-fav-route").forEach((b) => {
+    b.addEventListener("click", () => {
+      const r = state.favRoutes[Number(b.dataset.idx)];
+      state.planOrigin = { lat: r.origin_lat, lon: r.origin_lon, name: r.origin_name, portal: "" };
+      state.planDest = { lat: r.dest_lat, lon: r.dest_lon, name: r.dest_name, portal: "" };
+      $("plan-origin-input").value = r.origin_name;
+      $("plan-dest-input").value = r.dest_name;
+      if (r.default_time) $("plan-time").value = r.default_time;
+      switchView("plan");
+      calculatePlannedRoute();
     });
-    placesEl.querySelectorAll(".btn-del-fav-place").forEach((b) => {
-      b.addEventListener("click", async () => {
-        const id = Number(b.dataset.id);
-        await apiFetch(`/api/favorites/places/${id}`, { method: "DELETE" }).catch(() => {});
-        state.favPlaces = state.favPlaces.filter((x) => x.id !== id);
-        saveFavsMirror();
-        renderRoutePlacesStrip();
-        renderFavorites();
-      });
+  });
+
+  routesEl.querySelectorAll(".btn-del-fav-route").forEach((b) => {
+    b.addEventListener("click", async () => {
+      const id = Number(b.dataset.id);
+      await apiFetch(`/api/favorites/routes/${id}`, { method: "DELETE" }).catch(() => {});
+      state.favRoutes = state.favRoutes.filter((x) => x.id !== id);
+      saveFavsMirror();
+      renderQuickFavsStrip();
+      renderFavorites();
+      refreshAllFavoritesLive();
     });
-  }
+  });
 }
 
 async function checkFavoriteNow(idx) {
   const r = state.favRoutes[idx];
   const box = $(`fav-live-${idx}`);
   if (!r || !box) return;
-  box.classList.remove("hidden");
-  box.textContent = "Consultando SAE y tráfico en vivo...";
+  box.classList.add("loading");
+  box.textContent = "Actualizando estado actual de líneas...";
   try {
     const params = new URLSearchParams({
       origin_lat: r.origin_lat,
@@ -847,21 +745,33 @@ async function checkFavoriteNow(idx) {
     });
     const data = await apiFetch(`/api/route?${params}`);
     const best = (data.options || [])[0];
+    box.classList.remove("loading");
     if (!best) {
-      box.textContent = "Sin rutas disponibles ahora.";
+      box.textContent = "Sin rutas disponibles en este momento.";
       return;
     }
-    box.innerHTML = `<strong>MEJOR AHORA: ${Math.round(best.total_min)} min</strong> (${best.departure_time} &rarr; ${best.arrival_time})<br>${escapeHtml(best.summary)}${
-      best.traffic_delay_min > 0 ? `<br>Retraso tráfico: +${best.traffic_delay_min} min` : ""
-    }`;
+    const tLegs = best.legs.filter((l) => l.type === "bus");
+    const pills = tLegs
+      .map((bl) => `<span class="line-box" style="background:${escapeHtml(bl.color || "#dc2626")}">${escapeHtml(bl.line)}</span>`)
+      .join(` <span class="line-sep">&rarr;</span> `);
+    box.innerHTML = `
+      <div class="fav-live-top">
+        <div>${pills}</div>
+        <span class="fav-live-min">${Math.round(best.total_min)} min <small>(${best.departure_time}&rarr;${best.arrival_time})</small></span>
+      </div>
+      <div>${escapeHtml(best.summary)}</div>
+      ${best.traffic_delay_min > 0 ? `<div style="color:#d97706;margin-top:3px">Tráfico: +${best.traffic_delay_min} min</div>` : ""}`;
   } catch (err) {
+    box.classList.remove("loading");
     box.textContent = err.message;
   }
 }
 
-$("btn-refresh-all-favs").addEventListener("click", () => {
+function refreshAllFavoritesLive() {
   state.favRoutes.forEach((_, idx) => checkFavoriteNow(idx));
-});
+}
+
+$("btn-refresh-all-favs").addEventListener("click", refreshAllFavoritesLive);
 
 $("btn-toggle-add-route").addEventListener("click", () => {
   $("form-add-fav-route").classList.toggle("hidden");
@@ -876,92 +786,66 @@ $("form-add-fav-route").addEventListener("submit", async (e) => {
     const orig = await ensureResolved(state.favFormOrigin, $("fav-route-origin"), $("fav-route-origin-portal"));
     const dest = await ensureResolved(state.favFormDest, $("fav-route-dest"), $("fav-route-dest-portal"));
     if (!orig || !dest) {
-      alert("Selecciona origen y destino válidos en València.");
+      alert("Selecciona un origen y destino válidos en València.");
       return;
     }
-    const res = await apiFetch("/api/favorites/routes", {
-      method: "POST",
-      body: JSON.stringify({
-        name: $("fav-route-name").value.trim(),
-        origin_name: orig.name,
-        origin_lat: orig.lat,
-        origin_lon: orig.lon,
-        dest_name: dest.name,
-        dest_lat: dest.lat,
-        dest_lon: dest.lon,
-        default_time: $("fav-route-time").value || null,
-      }),
-    });
-    state.favRoutes.unshift(res.route);
+    const payload = {
+      name: $("fav-route-name").value.trim(),
+      origin_name: orig.name,
+      origin_lat: orig.lat,
+      origin_lon: orig.lon,
+      dest_name: dest.name,
+      dest_lat: dest.lat,
+      dest_lon: dest.lon,
+      default_time: $("fav-route-time").value || null,
+    };
+    try {
+      const res = await apiFetch("/api/favorites/routes", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      state.favRoutes.unshift(res.route);
+    } catch {
+      state.favRoutes.unshift({ id: Date.now(), ...payload });
+    }
     saveFavsMirror();
     e.target.reset();
     state.favFormOrigin = null;
     state.favFormDest = null;
     $("form-add-fav-route").classList.add("hidden");
+    renderQuickFavsStrip();
     renderFavorites();
+    refreshAllFavoritesLive();
   } catch (err) {
     alert(err.message);
   }
 });
 
-$("btn-toggle-add-place").addEventListener("click", () => {
-  $("form-add-fav-place").classList.toggle("hidden");
-});
-$("btn-cancel-add-place").addEventListener("click", () => {
-  $("form-add-fav-place").classList.add("hidden");
-});
-
-$("form-add-fav-place").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  try {
-    const loc = await ensureResolved(state.favFormPlace, $("fav-place-addr"), $("fav-place-portal"));
-    if (!loc) {
-      alert("Introduce una dirección válida en València.");
-      return;
-    }
-    const res = await apiFetch("/api/favorites/places", {
-      method: "POST",
-      body: JSON.stringify({
-        label: $("fav-place-label").value.trim(),
-        address: loc.name,
-        lat: loc.lat,
-        lon: loc.lon,
-      }),
-    });
-    state.favPlaces.unshift(res.place);
-    saveFavsMirror();
-    e.target.reset();
-    state.favFormPlace = null;
-    $("form-add-fav-place").classList.add("hidden");
-    renderRoutePlacesStrip();
-    renderFavorites();
-  } catch (err) {
-    alert(err.message);
-  }
-});
-
-// ---------- Optional Map Modal (No API Key, Clean OSM + Positron Monochrome) ----------
+// ---------- Optional Full-Color Map Modal (No API Key, Clean Voyager + OSM Color) ----------
 
 function ensureMapInitialized() {
   if (state.map) return true;
   if (typeof L === "undefined") {
-    alert("No se pudo cargar la librería del mapa. Comprueba tu conexión.");
+    alert("No se pudo cargar el mapa. Comprueba tu conexión.");
     return false;
   }
   state.map = L.map("map-container", { zoomControl: true }).setView(VALENCIA_CENTER, 14);
 
-  // Standard OpenStreetMap tiles (zero API key required, styled monochrome via CSS) with Carto fallback
-  const primaryTiles = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-    attribution: "&copy; OpenStreetMap contributors",
-    maxZoom: 19,
-  });
+  // Full-color Carto Voyager tiles (no API key) with standard OpenStreetMap fallback
+  const primaryTiles = L.tileLayer(
+    "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png",
+    {
+      attribution: "&copy; OpenStreetMap &copy; CARTO",
+      subdomains: "abcd",
+      maxZoom: 19,
+    }
+  );
   let switchedFallback = false;
   primaryTiles.on("tileerror", () => {
     if (!switchedFallback) {
       switchedFallback = true;
-      L.tileLayer("https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png", {
-        attribution: "&copy; OpenStreetMap &copy; CARTO",
-        subdomains: "abcd",
+      L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        attribution: "&copy; OpenStreetMap contributors",
         maxZoom: 19,
       }).addTo(state.map);
     }
@@ -980,7 +864,7 @@ function ensureMapInitialized() {
     state.mapPickLayer.clearLayers();
     L.circleMarker([lat, lng], {
       radius: 8,
-      fillColor: "#0a0a0a",
+      fillColor: state.mapPickTarget === "origin" ? "#16a34a" : "#dc2626",
       color: "#ffffff",
       weight: 3,
       fillOpacity: 1,
@@ -1007,7 +891,6 @@ function openMapModalBase(title, pickTarget = null) {
   state.mapRouteLayer.clearLayers();
   state.mapPickLayer.clearLayers();
 
-  // Critical for Leaflet inside toggled modal on mobile Safari
   setTimeout(() => {
     state.map.invalidateSize();
   }, 80);
@@ -1025,14 +908,14 @@ function openPickMapModal(target) {
 }
 
 function openRouteMapModal(option, origin, dest) {
-  openMapModalBase("MAPA DE RUTA", null);
+  if (!openMapModalBase("MAPA DE RUTA", null)) return;
   const allCoords = [];
 
   if (origin) {
     L.circleMarker([origin.lat, origin.lon], {
-      radius: 7,
-      fillColor: "#ffffff",
-      color: "#0a0a0a",
+      radius: 8,
+      fillColor: "#16a34a",
+      color: "#ffffff",
       weight: 3,
       fillOpacity: 1,
     })
@@ -1041,8 +924,8 @@ function openRouteMapModal(option, origin, dest) {
   }
   if (dest) {
     L.circleMarker([dest.lat, dest.lon], {
-      radius: 7,
-      fillColor: "#0a0a0a",
+      radius: 8,
+      fillColor: "#dc2626",
       color: "#ffffff",
       weight: 3,
       fillOpacity: 1,
@@ -1056,29 +939,31 @@ function openRouteMapModal(option, origin, dest) {
     allCoords.push(...leg.coords);
     if (leg.type === "walk") {
       L.polyline(leg.coords, {
-        color: "#525252",
-        weight: 3.5,
-        dashArray: "5 7",
-        opacity: 0.9,
+        color: "#2563eb",
+        weight: 4,
+        dashArray: "6 8",
+        opacity: 0.92,
       }).addTo(state.mapRouteLayer);
     } else if (leg.type === "bus") {
-      L.polyline(leg.coords, { color: "#ffffff", weight: 7, opacity: 0.9 }).addTo(state.mapRouteLayer);
-      L.polyline(leg.coords, { color: "#0a0a0a", weight: 4.5, opacity: 1 }).addTo(state.mapRouteLayer);
+      const lineColor = leg.color || "#dc2626";
+      // Crisp white halo + official line color (EMT Red, Metro/Tram official colors)
+      L.polyline(leg.coords, { color: "#ffffff", weight: 8, opacity: 0.9 }).addTo(state.mapRouteLayer);
+      L.polyline(leg.coords, { color: lineColor, weight: 5, opacity: 1 }).addTo(state.mapRouteLayer);
 
       L.circleMarker(leg.coords[0], {
-        radius: 6,
+        radius: 6.5,
         fillColor: "#ffffff",
-        color: "#0a0a0a",
-        weight: 2.5,
+        color: lineColor,
+        weight: 3,
         fillOpacity: 1,
       })
-        .bindPopup(`<b>Subir: ${escapeHtml(leg.from_name)}</b><br>Líneas: ${escapeHtml(leg.common_lines.join(", "))}`)
+        .bindPopup(`<b>Subir (${modeLabel(leg.mode)}): ${escapeHtml(leg.from_name)}</b><br>Líneas: ${escapeHtml(leg.common_lines.join(", "))}`)
         .addTo(state.mapRouteLayer);
 
       L.circleMarker(leg.coords[leg.coords.length - 1], {
-        radius: 6,
-        fillColor: "#0a0a0a",
-        color: "#ffffff",
+        radius: 6.5,
+        fillColor: "#facc15",
+        color: "#111113",
         weight: 2.5,
         fillOpacity: 1,
       })
@@ -1090,7 +975,7 @@ function openRouteMapModal(option, origin, dest) {
   setTimeout(() => {
     state.map.invalidateSize();
     if (allCoords.length >= 2) {
-      state.map.fitBounds(L.latLngBounds(allCoords), { padding: [32, 32] });
+      state.map.fitBounds(L.latLngBounds(allCoords), { padding: [36, 36] });
     }
   }, 100);
 }
@@ -1112,9 +997,11 @@ $("btn-confirm-map-pick").addEventListener("click", () => {
   $("map-modal").classList.add("hidden");
 });
 
+// Full-Color Live Municipal Traffic Layer
 $("btn-map-traffic").addEventListener("click", async () => {
   state.mapTrafficOn = !state.mapTrafficOn;
   $("btn-map-traffic").classList.toggle("active", state.mapTrafficOn);
+  $("map-traffic-legend").classList.toggle("hidden", !state.mapTrafficOn);
   if (!state.map) return;
   if (state.mapTrafficOn) {
     try {
@@ -1123,26 +1010,36 @@ $("btn-map-traffic").addEventListener("click", async () => {
       L.geoJSON(data.geojson, {
         style: (feat) => {
           const est = feat.properties?.estado;
-          // Monochrome intensity + clear dashed cut indicator
           const color =
-            est === 3 || est === 8
-              ? "#0a0a0a"
-              : est === 2 || est === 7
-              ? "#262626"
+            est === 0 || est === 5
+              ? "#16a34a"
               : est === 1 || est === 6
-              ? "#737373"
-              : "#a3a3a3";
+              ? "#f59e0b"
+              : est === 2 || est === 7
+              ? "#dc2626"
+              : est === 3 || est === 8
+              ? "#111111"
+              : "#9ca3af";
           return {
             color,
-            weight: est === 2 || est === 3 || est === 7 || est === 8 ? 4.5 : 2.5,
-            dashArray: est === 3 || est === 8 ? "4 4" : null,
-            opacity: est === null || est === 4 || est === 9 ? 0.2 : 0.85,
+            weight: est === 2 || est === 3 || est === 7 || est === 8 ? 5 : 3,
+            dashArray: est === 3 || est === 8 ? "5 5" : null,
+            opacity: est === null || est === 4 || est === 9 ? 0.25 : 0.85,
           };
         },
         onEachFeature: (feat, layer) => {
           const p = feat.properties || {};
-          const labels = { 0: "Fluido", 1: "Denso", 2: "Congestionado", 3: "Cortado", 5: "Fluido", 6: "Denso", 7: "Congestionado", 8: "Cortado" };
-          layer.bindPopup(`<b>${escapeHtml(p.denominacion || "Tramo")}</b><br>Estado: ${labels[p.estado] || "Sin datos"}`);
+          const labels = {
+            0: "Fluido",
+            1: "Denso",
+            2: "Congestionado",
+            3: "Cortado",
+            5: "Fluido (túnel)",
+            6: "Denso (túnel)",
+            7: "Congestionado (túnel)",
+            8: "Cortado (túnel)",
+          };
+          layer.bindPopup(`<b>${escapeHtml(p.denominacion || "Tramo")}</b><br>Estado: <b>${labels[p.estado] || "Sin datos"}</b>`);
         },
       }).addTo(state.mapTrafficLayer);
       state.mapTrafficLayer.addTo(state.map);
@@ -1152,6 +1049,7 @@ $("btn-map-traffic").addEventListener("click", async () => {
   }
 });
 
+// Nearby EMT Bus + Metrovalencia Stops Layer (Color Coded)
 $("btn-map-stops").addEventListener("click", async () => {
   state.mapStopsOn = !state.mapStopsOn;
   $("btn-map-stops").classList.toggle("active", state.mapStopsOn);
@@ -1159,26 +1057,28 @@ $("btn-map-stops").addEventListener("click", async () => {
   if (state.mapStopsOn) {
     try {
       const c = state.map.getCenter();
-      const data = await apiFetch(`/api/stops/nearby?lat=${c.lat}&lon=${c.lng}&radius_m=600&limit=18`);
+      const data = await apiFetch(`/api/stops/nearby?lat=${c.lat}&lon=${c.lng}&radius_m=650&limit=20`);
       state.mapStopsLayer.clearLayers();
       for (const s of data.stops || []) {
+        const isFgv = s.agency === "FGV";
         const mk = L.circleMarker([s.lat, s.lon], {
-          radius: 5,
-          fillColor: "#ffffff",
-          color: "#0a0a0a",
-          weight: 2,
+          radius: isFgv ? 7 : 5.5,
+          fillColor: isFgv ? "#2563eb" : "#ffffff",
+          color: isFgv ? "#ffffff" : "#dc2626",
+          weight: 2.5,
           fillOpacity: 1,
         });
-        mk.bindPopup(`<b>Parada ${s.stop_id}</b><br>${escapeHtml(s.name)}<br><small>Cargando SAE...</small>`);
+        const tag = isFgv ? "Metrovalencia" : `Parada EMT ${s.stop_id}`;
+        mk.bindPopup(`<b>${tag}</b><br>${escapeHtml(s.name)}<br><small>Cargando salidas en vivo...</small>`);
         mk.on("click", async () => {
           try {
-            const sae = await apiFetch(`/api/stops/${s.stop_id}/sae`);
-            const rows = (sae.arrivals || [])
+            const rt = await apiFetch(`/api/stops/${encodeURIComponent(s.stop_id)}/sae`);
+            const rows = (rt.arrivals || [])
               .slice(0, 6)
               .map((a) => `<div><b>L${escapeHtml(a.line)}</b> ${escapeHtml(a.destination)} — <b>${escapeHtml(a.raw_text)}</b></div>`)
               .join("");
             mk.setPopupContent(
-              `<b>Parada ${s.stop_id} · ${escapeHtml(s.name)}</b><br>${rows || "Sin estimaciones ahora"}`
+              `<b>${tag} · ${escapeHtml(s.name)}</b><br>${rows || "Sin próximas salidas en este momento"}`
             );
           } catch {}
         });
@@ -1191,26 +1091,15 @@ $("btn-map-stops").addEventListener("click", async () => {
   }
 });
 
-// ---------- Bootstrap ----------
-
-async function initAfterLogin() {
-  initPlanDefaults();
-  await initSmartGps();
-  await loadFavorites();
-}
+// ---------- Bootstrap (Direct Open Access — No Login Gate) ----------
 
 async function bootstrap() {
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.register("/sw.js").catch(() => {});
   }
-  try {
-    const me = await apiFetch("/api/auth/me");
-    if (me.authenticated && me.user) {
-      showAppShell(me.user);
-      return;
-    }
-  } catch {}
-  showAuthGate();
+  initPlanDefaults();
+  await initSmartGps();
+  await loadFavorites();
 }
 
 bootstrap();

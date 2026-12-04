@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 .DS_Store
 data/google_transit.zip
+data/fgv_metrovalencia.zip
 data/bus_lanes.geojson
 data/traffic_latest.geojson
 data/app.db

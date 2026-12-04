@@ -4,10 +4,10 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="robots" content="noindex, nofollow, noarchive, nosnippet, noai, noimageai" />
-  <meta name="theme-color" content="#0a0a0a" />
+  <meta name="theme-color" content="#dc2626" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black" />
-  <title>Acceso Privado</title>
+  <title>VLC // TRANSIT</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" href="/static/icon.svg" type="image/svg+xml" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -17,60 +17,17 @@
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <!-- ========== PRIVATE AUTH GATE ========== -->
-  <main id="auth-gate" class="auth-gate">
-    <section class="auth-box">
-      <div class="auth-header">
-        <span class="auth-kicker">ACCESO PRIVADO</span>
-        <h1 class="auth-title">Identificación</h1>
-      </div>
-
-      <div class="auth-tabs" role="tablist">
-        <button id="tab-login" class="auth-tab active" type="button">ENTRAR</button>
-        <button id="tab-register" class="auth-tab" type="button">REGISTRARSE</button>
-      </div>
-
-      <form id="auth-form" class="auth-form" autocomplete="on">
-        <div class="field">
-          <label for="auth-username">USUARIO</label>
-          <input id="auth-username" name="username" type="text" required minlength="2" maxlength="40" autocomplete="username" placeholder="tu_usuario" />
-        </div>
-
-        <div id="auth-display-wrap" class="field hidden">
-          <label for="auth-display">NOMBRE (OPCIONAL)</label>
-          <input id="auth-display" name="display_name" type="text" maxlength="60" autocomplete="name" placeholder="Tu nombre" />
-        </div>
-
-        <div class="field">
-          <label for="auth-password">CONTRASEÑA</label>
-          <input id="auth-password" name="password" type="password" required minlength="4" maxlength="128" autocomplete="current-password" placeholder="••••••" />
-        </div>
-
-        <div id="auth-error" class="form-error hidden"></div>
-
-        <button id="auth-submit" class="btn-primary full-width" type="submit">ENTRAR</button>
-      </form>
-    </section>
-  </main>
-
-  <!-- ========== MAIN APP SHELL (ONLY VISIBLE WHEN AUTHENTICATED) ========== -->
-  <div id="app-shell" class="app-shell hidden">
-    <!-- Top Header -->
+  <div id="app-shell" class="app-shell">
+    <!-- Top Accent Strip + Header -->
     <header class="topbar">
       <div class="topbar-brand">
-        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true">
-          <rect x="3" y="3" width="18" height="18" />
-          <path d="M7 9h10M7 13h6M7 17h4" />
-        </svg>
+        <span class="brand-mark" aria-hidden="true"></span>
         <span class="brand-name">VLC // TRANSIT</span>
       </div>
-      <div class="topbar-right">
-        <span id="user-badge" class="user-badge"></span>
-        <button id="btn-logout" class="btn-icon-text" type="button" title="Cerrar sesión">
-          <svg class="ico-sm" viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M9 21H5V3h4M16 17l5-5-5-5M21 12H9" />
-          </svg>
-        </button>
+      <div class="topbar-modes">
+        <span class="mode-dot mode-bus">BUS</span>
+        <span class="mode-dot mode-metro">METRO</span>
+        <span class="mode-dot mode-tram">TRAM</span>
       </div>
     </header>
 
@@ -80,20 +37,20 @@
       <section id="view-route" class="view active">
         <div class="section-head">
           <h2>¿A dónde vas?</h2>
-          <span class="tag-live">EN VIVO</span>
+          <span class="tag-live"><span class="live-square"></span>EN VIVO</span>
         </div>
 
         <div class="box search-panel">
           <!-- Origin -->
           <div class="addr-block">
             <div class="addr-label-row">
-              <label for="origin-input">ORIGEN</label>
+              <label for="origin-input"><span class="pin-sq pin-origin"></span>ORIGEN</label>
               <div class="addr-actions">
-                <button id="btn-gps" class="btn-mini" type="button" title="Actualizar ubicación GPS">
+                <button id="btn-gps" class="btn-mini btn-accent-green" type="button" title="Actualizar ubicación GPS">
                   <svg class="ico-xs" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>
                   <span>GPS</span>
                 </button>
-                <button id="btn-pick-origin-map" class="btn-mini" type="button" title="Elegir origen en el mapa">
+                <button id="btn-pick-origin-map" class="btn-mini btn-accent-blue" type="button" title="Elegir origen en el mapa">
                   <svg class="ico-xs" viewBox="0 0 24 24"><path d="M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2V6z"/><path d="M9 4v14M15 6v14"/></svg>
                   <span>MAPA</span>
                 </button>
@@ -101,7 +58,7 @@
             </div>
             <div class="addr-inputs">
               <div class="input-rel flex-1">
-                <input id="origin-input" type="text" placeholder="Calle / Carrer o parada..." autocomplete="off" />
+                <input id="origin-input" type="text" placeholder="Calle / Carrer, metro o parada..." autocomplete="off" />
                 <div id="origin-suggestions" class="suggestions hidden"></div>
               </div>
               <input id="origin-portal" class="portal-input" type="text" inputmode="numeric" placeholder="N.º" maxlength="6" aria-label="Número de portal origen" />
@@ -120,9 +77,9 @@
           <!-- Destination -->
           <div class="addr-block">
             <div class="addr-label-row">
-              <label for="dest-input">DESTINO</label>
+              <label for="dest-input"><span class="pin-sq pin-dest"></span>DESTINO</label>
               <div class="addr-actions">
-                <button id="btn-pick-dest-map" class="btn-mini" type="button" title="Elegir destino en el mapa">
+                <button id="btn-pick-dest-map" class="btn-mini btn-accent-blue" type="button" title="Elegir destino en el mapa">
                   <svg class="ico-xs" viewBox="0 0 24 24"><path d="M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2V6z"/><path d="M9 4v14M15 6v14"/></svg>
                   <span>MAPA</span>
                 </button>
@@ -130,15 +87,15 @@
             </div>
             <div class="addr-inputs">
               <div class="input-rel flex-1">
-                <input id="dest-input" type="text" placeholder="Calle / Carrer, portal o lugar..." autocomplete="off" />
+                <input id="dest-input" type="text" placeholder="Calle / Carrer, portal o estación..." autocomplete="off" />
                 <div id="dest-suggestions" class="suggestions hidden"></div>
               </div>
               <input id="dest-portal" class="portal-input" type="text" inputmode="numeric" placeholder="N.º" maxlength="6" aria-label="Número de portal destino" />
             </div>
           </div>
 
-          <!-- Quick Saved Places Strip -->
-          <div id="route-places-strip" class="places-strip hidden"></div>
+          <!-- Quick Saved Favorite Routes Strip -->
+          <div id="route-favs-strip" class="places-strip hidden"></div>
 
           <!-- Preference + Submit -->
           <div class="controls-row">
@@ -154,8 +111,8 @@
         <div id="status-bar" class="status-bar hidden"></div>
         <div id="results" class="results-list">
           <div class="empty-box">
-            <p class="empty-title">CONSULTA EN TIEMPO REAL</p>
-            <p class="empty-desc">Introduce calle (castellano o valenciano) y número de portal para comparar combinaciones rápidas frente a líneas directas con datos SAE y tráfico.</p>
+            <p class="empty-title">EMT BUS + METROVALENCIA EN TIEMPO REAL</p>
+            <p class="empty-desc">Introduce una calle (castellano o valenciano), portal o estación de metro/tranvía para comparar las mejores combinaciones con datos en vivo y tráfico.</p>
           </div>
         </div>
       </section>
@@ -164,7 +121,7 @@
       <section id="view-plan" class="view">
         <div class="section-head">
           <h2>Planificar hora</h2>
-          <span class="tag-mono">ESTIMACIÓN</span>
+          <span class="tag-blue">ESTIMACIÓN</span>
         </div>
 
         <div class="box search-panel">
@@ -181,12 +138,12 @@
 
           <div class="addr-block">
             <div class="addr-label-row">
-              <label for="plan-origin-input">ORIGEN</label>
+              <label for="plan-origin-input"><span class="pin-sq pin-origin"></span>ORIGEN</label>
               <button id="btn-plan-use-current" class="btn-mini" type="button">USAR ACTUAL</button>
             </div>
             <div class="addr-inputs">
               <div class="input-rel flex-1">
-                <input id="plan-origin-input" type="text" placeholder="Calle / Carrer de salida..." autocomplete="off" />
+                <input id="plan-origin-input" type="text" placeholder="Calle / Carrer o estación..." autocomplete="off" />
                 <div id="plan-origin-suggestions" class="suggestions hidden"></div>
               </div>
               <input id="plan-origin-portal" class="portal-input" type="text" inputmode="numeric" placeholder="N.º" maxlength="6" />
@@ -195,11 +152,11 @@
 
           <div class="addr-block">
             <div class="addr-label-row">
-              <label for="plan-dest-input">DESTINO</label>
+              <label for="plan-dest-input"><span class="pin-sq pin-dest"></span>DESTINO</label>
             </div>
             <div class="addr-inputs">
               <div class="input-rel flex-1">
-                <input id="plan-dest-input" type="text" placeholder="Calle / Carrer de destino..." autocomplete="off" />
+                <input id="plan-dest-input" type="text" placeholder="Calle / Carrer o estación..." autocomplete="off" />
                 <div id="plan-dest-suggestions" class="suggestions hidden"></div>
               </div>
               <input id="plan-dest-portal" class="portal-input" type="text" inputmode="numeric" placeholder="N.º" maxlength="6" />
@@ -212,35 +169,34 @@
         <div id="plan-status-bar" class="status-bar hidden"></div>
         <div id="plan-results" class="results-list">
           <div class="empty-box">
-            <p class="empty-title">SALIDA ANTICIPADA</p>
-            <p class="empty-desc">Calcula las mejores combinaciones para una hora futura usando frecuencias GTFS del día elegido y el estado actual del tráfico.</p>
+            <p class="empty-title">SALIDA ANTICIPADA MULTIMODAL</p>
+            <p class="empty-desc">Calcula las mejores combinaciones de bus, metro y tranvía para cualquier día y hora usando horarios GTFS y tráfico actual.</p>
           </div>
         </div>
       </section>
 
-      <!-- ===== VIEW 3: FAVORITOS ===== -->
+      <!-- ===== VIEW 3: FAVORITOS (DYNAMIC LIVE ORIGIN -> DEST) ===== -->
       <section id="view-favs" class="view">
         <div class="section-head">
           <h2>Favoritos</h2>
-          <button id="btn-refresh-all-favs" class="btn-mini" type="button">ACTUALIZAR ESTADO</button>
+          <div class="head-actions">
+            <button id="btn-refresh-all-favs" class="btn-mini btn-accent-green" type="button">ACTUALIZAR</button>
+            <button id="btn-toggle-add-route" class="btn-mini btn-accent-red" type="button">+ AÑADIR</button>
+          </div>
         </div>
 
-        <!-- Favorite Routes -->
-        <div class="subhead-row">
-          <h3>TRAYECTOS GUARDADOS</h3>
-          <button id="btn-toggle-add-route" class="btn-mini" type="button">+ AÑADIR</button>
-        </div>
+        <p class="view-note">Cada favorito guarda tu <strong>origen y destino</strong> y calcula automáticamente el estado real actual de bus, metro y tranvía.</p>
 
         <form id="form-add-fav-route" class="box mini-form hidden">
           <div class="field">
             <label for="fav-route-name">NOMBRE DEL TRAYECTO</label>
-            <input id="fav-route-name" type="text" placeholder="Ej. Casa -> Universidad" required maxlength="80" />
+            <input id="fav-route-name" type="text" placeholder="Ej. Casa -> La Cadena" required maxlength="80" />
           </div>
           <div class="field">
             <label for="fav-route-origin">ORIGEN</label>
             <div class="addr-inputs">
               <div class="input-rel flex-1">
-                <input id="fav-route-origin" type="text" placeholder="Buscar calle origen..." autocomplete="off" required />
+                <input id="fav-route-origin" type="text" placeholder="Calle / Carrer o estación..." autocomplete="off" required />
                 <div id="fav-route-origin-sug" class="suggestions hidden"></div>
               </div>
               <input id="fav-route-origin-portal" class="portal-input" type="text" inputmode="numeric" placeholder="N.º" maxlength="6" />
@@ -250,7 +206,7 @@
             <label for="fav-route-dest">DESTINO</label>
             <div class="addr-inputs">
               <div class="input-rel flex-1">
-                <input id="fav-route-dest" type="text" placeholder="Buscar calle destino..." autocomplete="off" required />
+                <input id="fav-route-dest" type="text" placeholder="Calle / Carrer o estación..." autocomplete="off" required />
                 <div id="fav-route-dest-sug" class="suggestions hidden"></div>
               </div>
               <input id="fav-route-dest-portal" class="portal-input" type="text" inputmode="numeric" placeholder="N.º" maxlength="6" />
@@ -262,49 +218,20 @@
           </div>
           <div class="form-actions">
             <button id="btn-cancel-add-route" class="btn-secondary" type="button">CANCELAR</button>
-            <button class="btn-primary" type="submit">GUARDAR</button>
+            <button class="btn-primary" type="submit">GUARDAR FAVORITO</button>
           </div>
         </form>
 
         <div id="fav-routes-list" class="stack-list"></div>
-
-        <!-- Favorite Places -->
-        <div class="subhead-row mt-lg">
-          <h3>DIRECCIONES FAVORITAS</h3>
-          <button id="btn-toggle-add-place" class="btn-mini" type="button">+ AÑADIR</button>
-        </div>
-
-        <form id="form-add-fav-place" class="box mini-form hidden">
-          <div class="field">
-            <label for="fav-place-label">ETIQUETA</label>
-            <input id="fav-place-label" type="text" placeholder="Ej. Casa, Trabajo, Gimnasio" required maxlength="60" />
-          </div>
-          <div class="field">
-            <label for="fav-place-addr">DIRECCIÓN</label>
-            <div class="addr-inputs">
-              <div class="input-rel flex-1">
-                <input id="fav-place-addr" type="text" placeholder="Calle / Carrer..." autocomplete="off" required />
-                <div id="fav-place-addr-sug" class="suggestions hidden"></div>
-              </div>
-              <input id="fav-place-portal" class="portal-input" type="text" inputmode="numeric" placeholder="N.º" maxlength="6" />
-            </div>
-          </div>
-          <div class="form-actions">
-            <button id="btn-cancel-add-place" class="btn-secondary" type="button">CANCELAR</button>
-            <button class="btn-primary" type="submit">GUARDAR</button>
-          </div>
-        </form>
-
-        <div id="fav-places-list" class="stack-list"></div>
       </section>
 
       <!-- Attribution Footer -->
       <footer class="footer-attr">
-        Datos: Ayuntamiento de València (CC BY 4.0) · EMT València · © OpenStreetMap &amp; CARTO
+        Datos: Ayuntamiento de València (CC BY 4.0) · EMT València · Metrovalencia (FGV) · © OpenStreetMap &amp; CARTO
       </footer>
     </main>
 
-    <!-- Fixed Bottom Navigation Bar (3 Clean Rectangular Tabs) -->
+    <!-- Fixed Bottom Navigation Bar -->
     <nav class="bottom-nav" aria-label="Navegación principal">
       <button class="nav-btn active" data-view="route" type="button">
         <svg class="ico" viewBox="0 0 24 24"><path d="M5 19L19 5M11 5h8v8"/><rect x="3" y="15" width="6" height="6"/></svg>
@@ -321,7 +248,7 @@
     </nav>
   </div>
 
-  <!-- ========== OPTIONAL MAP MODAL (ON DEMAND ONLY) ========== -->
+  <!-- ========== OPTIONAL FULL-COLOR MAP MODAL ========== -->
   <div id="map-modal" class="map-modal hidden" role="dialog" aria-modal="true" aria-label="Mapa">
     <div class="map-modal-bar">
       <span id="map-modal-title" class="map-modal-title">MAPA</span>
@@ -330,6 +257,12 @@
         <button id="btn-map-stops" class="btn-mini" type="button">PARADAS</button>
         <button id="btn-close-map" class="btn-mini btn-dark" type="button">CERRAR</button>
       </div>
+    </div>
+    <div id="map-traffic-legend" class="map-legend hidden">
+      <span class="leg-item"><i style="background:#16a34a"></i>Fluido</span>
+      <span class="leg-item"><i style="background:#f59e0b"></i>Denso</span>
+      <span class="leg-item"><i style="background:#dc2626"></i>Congestionado</span>
+      <span class="leg-item"><i style="background:#111111"></i>Cortado</span>
     </div>
     <div id="map-container" class="map-container"></div>
     <div id="map-pick-footer" class="map-pick-footer hidden">

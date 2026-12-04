@@ -1,4 +1,4 @@
-const CACHE_NAME = "transit-vlc-pwa-v3";
+const CACHE_NAME = "vlc-transit-pwa-v4";
 const SHELL_ASSETS = [
   "/",
   "/manifest.json",
@@ -37,7 +37,6 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Network-first for shell assets so updates propagate immediately to iPhone
   event.respondWith(
     fetch(event.request)
       .then((res) => {
