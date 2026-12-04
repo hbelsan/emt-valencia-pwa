@@ -1,9 +1,23 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect width="128" height="128" fill="#0a0a0a"/>
-  <rect x="0" y="0" width="128" height="10" fill="#dc2626"/>
-  <rect x="20" y="24" width="88" height="84" fill="none" stroke="#ffffff" stroke-width="5"/>
-  <path d="M36 48 H92" stroke="#dc2626" stroke-width="7" stroke-linecap="square"/>
-  <path d="M36 68 H76" stroke="#2563eb" stroke-width="7" stroke-linecap="square"/>
-  <path d="M36 88 H62" stroke="#16a34a" stroke-width="7" stroke-linecap="square"/>
-  <rect x="82" y="80" width="12" height="12" fill="#ffffff"/>
+  <!-- Strict 90-degree rectangular multimodal transit emblem ("V" of València + transfer hub) -->
+  <rect width="128" height="128" fill="#111113"/>
+  <rect x="8" y="8" width="112" height="112" fill="none" stroke="#ffffff" stroke-width="3"/>
+
+  <!-- Red EMT Bus line entering from top-left to central transfer hub -->
+  <polyline points="24,28 24,56 54,56 54,84" fill="none" stroke="#dc2626" stroke-width="10" stroke-linecap="square" stroke-linejoin="miter"/>
+
+  <!-- Blue Tram line entering from top-right to central transfer hub -->
+  <polyline points="104,28 104,56 74,56 74,84" fill="none" stroke="#2563eb" stroke-width="10" stroke-linecap="square" stroke-linejoin="miter"/>
+
+  <!-- Green Metro line descending straight down the center into the hub -->
+  <line x1="64" y1="24" x2="64" y2="84" stroke="#16a34a" stroke-width="10" stroke-linecap="square"/>
+
+  <!-- Origin stop squares (top) -->
+  <rect x="18" y="22" width="12" height="12" fill="#ffffff"/>
+  <rect x="58" y="18" width="12" height="12" fill="#ffffff"/>
+  <rect x="98" y="22" width="12" height="12" fill="#ffffff"/>
+
+  <!-- Central rectangular interchange hub (convergence of Bus + Metro + Tram) -->
+  <rect x="44" y="80" width="40" height="24" fill="#ffffff"/>
+  <rect x="52" y="88" width="24" height="8" fill="#111113"/>
 </svg>

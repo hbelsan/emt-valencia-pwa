@@ -1,4 +1,4 @@
-const CACHE_NAME = "vlc-transit-pwa-v5";
+const CACHE_NAME = "vlc-transit-pwa-v6";
 const SHELL_ASSETS = [
   "/",
   "/manifest.json",

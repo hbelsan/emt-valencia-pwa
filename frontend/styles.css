@@ -125,11 +125,11 @@ body {
   gap: 8px;
 }
 
-.brand-mark {
-  width: 10px;
-  height: 18px;
-  background: var(--red);
-  display: inline-block;
+.brand-logo {
+  width: 26px;
+  height: 26px;
+  display: block;
+  flex-shrink: 0;
 }
 
 .brand-name {
