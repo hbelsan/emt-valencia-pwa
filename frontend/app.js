@@ -831,26 +831,11 @@ function ensureMapInitialized() {
   }
   state.map = L.map("map-container", { zoomControl: true }).setView(VALENCIA_CENTER, 14);
 
-  // Full-color Carto Voyager tiles (no API key) with standard OpenStreetMap fallback
-  const primaryTiles = L.tileLayer(
-    "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png",
-    {
-      attribution: "&copy; OpenStreetMap &copy; CARTO",
-      subdomains: "abcd",
-      maxZoom: 19,
-    }
-  );
-  let switchedFallback = false;
-  primaryTiles.on("tileerror", () => {
-    if (!switchedFallback) {
-      switchedFallback = true;
-      L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-        attribution: "&copy; OpenStreetMap contributors",
-        maxZoom: 19,
-      }).addTo(state.map);
-    }
-  });
-  primaryTiles.addTo(state.map);
+  // Standard OpenStreetMap full-color tiles (100% free, never requires an API key)
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+    attribution: "&copy; OpenStreetMap contributors",
+    maxZoom: 19,
+  }).addTo(state.map);
 
   state.mapTrafficLayer = L.layerGroup();
   state.mapStopsLayer = L.layerGroup();
